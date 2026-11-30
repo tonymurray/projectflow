@@ -11,6 +11,10 @@
     "icon": "\u25b6\ufe0f$_",
     "name": "Run Script"
   },
+  "claude_session": {
+    "icon": "assets/icons/claude.svg",
+    "name": "Claude Session"
+  },
   "browser": {
     "icon": "\ud83c\udf10",
     "name": "Default Browser"
@@ -150,5 +154,49 @@
   ".md": {
     "icon": "\ud83c\udd43",
     "name": "Markdown files"
+  },
+  ".csv": {
+    "icon": "\ud83d\udcca",
+    "name": "CSV files"
+  },
+  ".pdf": {
+    "icon": "\ud83d\udcd5",
+    "name": "PDF files"
+  },
+  ".json": {
+    "icon": "\ud83d\udccb",
+    "name": "JSON files"
+  },
+  ".html": {
+    "icon": "\ud83c\udf10",
+    "name": "HTML files"
+  },
+  ".htm": {
+    "icon": "\ud83c\udf10",
+    "name": "HTML files"
+  },
+  ".png": {
+    "icon": "\ud83d\uddbc\ufe0f",
+    "name": "Image files"
+  },
+  ".jpg": {
+    "icon": "\ud83d\uddbc\ufe0f",
+    "name": "Image files"
+  },
+  ".jpeg": {
+    "icon": "\ud83d\uddbc\ufe0f",
+    "name": "Image files"
+  },
+  ".gif": {
+    "icon": "\ud83d\uddbc\ufe0f",
+    "name": "Image files"
+  },
+  ".log": {
+    "icon": "\ud83d\udcdc",
+    "name": "Log files"
+  },
+  ".zip": {
+    "icon": "\ud83d\udddc\ufe0f",
+    "name": "Archive files"
   }
 }

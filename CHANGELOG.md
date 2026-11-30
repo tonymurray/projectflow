@@ -2,6 +2,18 @@
 
 All notable changes to ProjectFlow are documented here. This project doesn't use semantic versioning; entries are grouped by date.
 
+## 2026-11-30 (Desktop: new automatic "Claude Sessions" launcher category; Project Documents polish)
+
+### Added
+- **"Claude Sessions" dynamic launcher category**: if a project's Docs folder and/or Work Folder contains a `CLAUDE.md` (case-insensitive) and/or a `claude--resume-*` script, a one-click launcher ("Claude (Docs Folder)" / "Claude (Work Folder)") now appears automatically — same "computed fresh from disk every render, never persisted" model as the existing AI/Project Documents/Tagged Files categories (Standard layout always; Focus layout's Resources tab only). Clicking it opens/reuses a Terminal viewer tab rooted at that folder and runs `claude`, or `bash <script>` verbatim if a `claude--resume-*` file is present (deliberately run as-is rather than parsed for a session ID, so `--resume`/`--continue`/extra flags/env in the script just work, and a script added later is picked up on the next click). New `claude_session` app type: routed through the same ttyd paste-and-submit mechanism as `alias`/`run`, with the same "$_" open-in-external-terminal icon and external-terminal/qtconsole fallback, gated by the shared-project trust confirmation like every other command-executing type. New bundled icon `assets/icons/claude.svg` (a plain geometric glyph, not Anthropic's actual logo) and `icon_preferences.json` entry. Own header color override (`claude_session_header_color`, Settings → Themes) and own 👁 hide-list, folded into the existing "N hidden — Manage" dialog.
+- **Per-extension icons for a handful of common file types** (`icon_preferences.json`): `.csv`, `.pdf`, `.json`, `.html`/`.htm`, `.png`/`.jpg`/`.jpeg`/`.gif`, `.log`, `.zip` — previously only `.md` had its own icon, so every other file type (in a real launcher item or the Project Documents category) fell back to the generic ⚙️ "default app" icon.
+- **"↗ Open externally" button on Project Documents items**: bypasses Focus layout's internal-viewer routing (`force_external=True`) so a `.md`/`.pdf`/image always opens in its real OS default app on demand, without changing what the main click does — same affordance as the "$_" button on `alias`/`run`/`claude_session` items, just generic rather than terminal-specific.
+
+### Fixed
+- **Project Documents items showed a one-size-fits-all 📄 icon regardless of file type** (e.g. a `.csv` and a `.md` in the same folder looked identical) — now resolved through the same `_icon_key_for_app()`/`APP_INFO` per-extension lookup real launcher items already use, so adding an icon for a new extension in Settings → Icon Preferences needs no code change.
+- **Project Documents and Claude Sessions item buttons rendered at the app's larger default Qt font size instead of matching regular launcher items** — both now set `font-size: {self._ui_font_size()}px` explicitly, same as every other launcher button.
+- **Project Documents, Tagged Files, and Claude Sessions all rendered their item list on a visibly different, tinted `QGroupBox` background** (`bg_purple_light`) instead of the plain `bg_group` every real category's own group box uses — most noticeable in "modern" theme, where the mismatched box's small fixed corner radius clashed against the larger rounded item buttons inside it. All three now use `bg_group`, matching real categories exactly.
+
 ## 2026-11-25 (Desktop: new "All Projects" cross-project recently-added resources viewer; "All To-Dos" renamed to "To-Dos"; Docs/Documentation naming corrected)
 
 ### Added

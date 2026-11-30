@@ -3086,6 +3086,7 @@ class ProjectFlowApp(QMainWindow):
         category_color_rows = [
             ("project_docs_header_color", "📁 Project Documents", self.t('bg_warning')),
             ("tagged_files_header_color", "🏷️ Tagged Files", self.t('bg_purple')),
+            ("claude_session_header_color", "Claude Sessions", self.t('bg_green_2')),
         ]
         for settings_key, label_text, theme_default in category_color_rows:
             row_label = QLabel(f"  {label_text}:")
@@ -3896,11 +3897,41 @@ class ProjectFlowApp(QMainWindow):
         self.save_settings()
         self.refresh_projects()
 
+    def _claude_session_hidden_paths_key(self):
+        """Absolute path of the current config — scopes claude_session_hidden_paths per
+        project. Mirrors _ai_hidden_paths_key()/_project_docs_hidden_paths_key()."""
+        if getattr(self, 'current_config_file', None):
+            return os.path.abspath(self.current_config_file)
+        return None
+
+    def _get_claude_session_hidden_paths(self):
+        key = self._claude_session_hidden_paths_key()
+        if not key:
+            return set()
+        return set(self.settings.get('claude_session_hidden_paths', {}).get(key, []))
+
+    def _toggle_claude_session_item_hidden(self, path):
+        """Hide a Claude Sessions item (👁 toggle) — stored in .projectflow_settings.json,
+        never the project JSON, same reasoning as _toggle_ai_item_hidden()/
+        _toggle_project_doc_item_hidden(): a personal declutter preference, not project
+        content. These items aren't self.COLUMN_1 data either (see
+        _get_claude_session_category_items())."""
+        key = self._claude_session_hidden_paths_key()
+        if not key:
+            return
+        hidden = self.settings.setdefault('claude_session_hidden_paths', {}).setdefault(key, [])
+        abs_path = os.path.abspath(path)
+        if abs_path not in hidden:
+            hidden.append(abs_path)
+        self.save_settings()
+        self.refresh_projects()
+
     def _get_all_hidden_items(self):
-        """Everything currently hidden via a per-item 👁 toggle — the AI bucket and the
-        Project Documents bucket are the only two places this exists (real Docs/Resources
-        items have no hide state, only delete) — for the "N hidden — Manage" dialog.
-        Each entry is tagged with its source so _unhide_item() can reverse the right one."""
+        """Everything currently hidden via a per-item 👁 toggle — the AI bucket, the
+        Project Documents bucket, and the Claude Sessions bucket are the only three places
+        this exists (real Docs/Resources items have no hide state, only delete) — for the
+        "N hidden — Manage" dialog. Each entry is tagged with its source so _unhide_item()
+        can reverse the right one."""
         items = [
             {'label': os.path.basename(abs_path), 'path': abs_path, 'source': 'ai'}
             for abs_path in sorted(self._get_ai_hidden_paths())
@@ -3909,13 +3940,27 @@ class ProjectFlowApp(QMainWindow):
             {'label': f"{os.path.basename(abs_path)} (Project Documents)", 'path': abs_path, 'source': 'project_docs'}
             for abs_path in sorted(self._get_project_docs_hidden_paths())
         ]
+        items += [
+            {'label': f"{os.path.basename(abs_path)} (Claude Sessions)", 'path': abs_path, 'source': 'claude_session'}
+            for abs_path in sorted(self._get_claude_session_hidden_paths())
+        ]
         return items
 
     def _unhide_item(self, hidden_entry):
-        """Reverse _toggle_ai_item_hidden()/_toggle_project_doc_item_hidden() for one entry
-        from _get_all_hidden_items(), based on its 'source' tag."""
-        settings_key = 'ai_hidden_paths' if hidden_entry.get('source') == 'ai' else 'project_docs_hidden_paths'
-        key = self._ai_hidden_paths_key() if hidden_entry.get('source') == 'ai' else self._project_docs_hidden_paths_key()
+        """Reverse _toggle_ai_item_hidden()/_toggle_project_doc_item_hidden()/
+        _toggle_claude_session_item_hidden() for one entry from _get_all_hidden_items(),
+        based on its 'source' tag."""
+        source = hidden_entry.get('source')
+        settings_key = {
+            'ai': 'ai_hidden_paths',
+            'project_docs': 'project_docs_hidden_paths',
+            'claude_session': 'claude_session_hidden_paths',
+        }.get(source, 'project_docs_hidden_paths')
+        key = {
+            'ai': self._ai_hidden_paths_key(),
+            'project_docs': self._project_docs_hidden_paths_key(),
+            'claude_session': self._claude_session_hidden_paths_key(),
+        }.get(source, self._project_docs_hidden_paths_key())
         if key:
             hidden_list = self.settings.get(settings_key, {}).get(key, [])
             if hidden_entry['path'] in hidden_list:
@@ -4026,6 +4071,12 @@ class ProjectFlowApp(QMainWindow):
         mechanism as _project_docs_header_color(), falling back to `bg_purple`."""
         return self.settings.get('tagged_files_header_color') or self.t('bg_purple')
 
+    def _claude_session_header_color(self):
+        """Resolved header color for the "Claude Sessions" category block — same override
+        mechanism as _project_docs_header_color()/_tagged_files_header_color(), falling
+        back to `bg_green_2`."""
+        return self.settings.get('claude_session_header_color') or self.t('bg_green_2')
+
     def _get_project_documents_category_items(self):
         """Detect files sitting directly in this project's own Documents subfolder
         that aren't yet a real launcher item anywhere, and surface them as an automatic,
@@ -4079,6 +4130,78 @@ class ProjectFlowApp(QMainWindow):
                 continue
             stem = os.path.splitext(fname)[0]
             items.append([self._titleize_stem(stem), full_path, "default"])
+        return items
+
+    def _find_claude_resume_script(self, folder):
+        """First claude--resume-* file directly in folder, or None. Top-level only, same
+        convention as _get_project_documents_category_items()'s own flat scan. Sorted so a
+        folder with more than one resume script picks a stable, deterministic one rather
+        than whatever os.listdir() happens to return first."""
+        try:
+            matches = sorted(
+                f for f in os.listdir(folder)
+                if f.startswith("claude--resume-") and os.path.isfile(os.path.join(folder, f))
+            )
+        except OSError:
+            return None
+        return os.path.join(folder, matches[0]) if matches else None
+
+    def _build_claude_session_shell_cmd(self, folder):
+        """The actual command to run for a Claude Sessions launcher at `folder` — resuming
+        via its own claude--resume-* script if one exists (run verbatim via bash, so
+        whatever it actually contains — `claude --resume <id>`, `--continue`, extra
+        flags/env — just works, no parsing), else a plain fresh `claude`."""
+        resume_script = self._find_claude_resume_script(folder)
+        if resume_script:
+            return f"bash {shlex.quote(resume_script)}"
+        return "claude"
+
+    def _get_claude_session_category_items(self):
+        """Detect a CLAUDE.md (case-insensitive) or a claude--resume-* script sitting
+        directly in this project's Docs folder and/or Work Folder, and surface a one-click
+        "Claude Sessions" launcher for each — mirrors _get_ai_category_items()/
+        _get_project_documents_category_items(): live/dynamic, computed fresh from disk on
+        every render, never written to self.COLUMN_1.
+
+        Uses _preview_project_documents_path() (never _get_or_create_project_documents_folder())
+        for the Docs side, same "don't create a folder just for rendering the launcher
+        column" reasoning as Project Documents. The Work Folder (config_folder_path) is
+        only considered when it resolves to a different absolute path than the Docs
+        folder, so a project where both coincide doesn't get the item twice. Labels are
+        always "Claude (Docs Folder)"/"Claude (Work Folder)" — fixed, regardless of
+        whether one or both qualify, so there's no conditional-label logic to maintain."""
+        hidden_paths = self._get_claude_session_hidden_paths()
+        items = []
+        seen_folders = set()
+
+        def _check(folder, label):
+            if not folder:
+                return
+            folder = os.path.expanduser(folder)
+            if not os.path.isdir(folder):
+                return
+            abs_folder = os.path.abspath(folder)
+            if abs_folder in seen_folders:
+                return
+            seen_folders.add(abs_folder)
+            try:
+                entries = os.listdir(folder)
+            except OSError:
+                return
+            has_claude_md = any(
+                n.lower() == "claude.md" and os.path.isfile(os.path.join(folder, n))
+                for n in entries
+            )
+            has_resume = self._find_claude_resume_script(folder) is not None
+            if not (has_claude_md or has_resume):
+                return
+            if abs_folder in hidden_paths:
+                return
+            items.append([label, folder, "claude_session"])
+
+        docs_folder = self._preview_project_documents_path()
+        _check(docs_folder, "Claude (Docs Folder)")
+        _check(getattr(self, 'config_folder_path', None), "Claude (Work Folder)")
         return items
 
     def _build_grouped_categories(self):
@@ -14520,12 +14643,12 @@ function filterAliases(q) {{
                                 drop_zone_layout.addWidget(btn_container)
                                 category_drop_zone.add_item(btn_container, true_idx)
 
-                            # Alias/Run launchers now default into the built-in Terminal
-                            # viewer (see open_in_app's unconditional alias/run routing
-                            # block — not Focus-layout-gated like every other preview icon
-                            # here), so the icon's job is always "open externally" instead,
-                            # regardless of layout.
-                            elif app in ("alias", "run"):
+                            # Alias/Run/Claude Session launchers now default into the built-in
+                            # Terminal viewer (see open_in_app's unconditional alias/run/
+                            # claude_session routing block — not Focus-layout-gated like
+                            # every other preview icon here), so the icon's job is always
+                            # "open externally" instead, regardless of layout.
+                            elif app in ("alias", "run", "claude_session"):
                                 btn_layout = QHBoxLayout()
                                 btn_layout.setContentsMargins(0, 0, 0, 0)
                                 btn_layout.setSpacing(2)
@@ -14727,7 +14850,7 @@ function filterAliases(q) {{
                             border-bottom-left-radius: 5px;
                             border-bottom-right-radius: 5px;
                             padding-top: 10px;
-                            background-color: {self.t('bg_purple_light')};
+                            background-color: {self.t('bg_group')};
                             margin-top: 0px;
                         }}
                     """)
@@ -14740,7 +14863,25 @@ function filterAliases(q) {{
                         row_layout.setContentsMargins(0, 0, 0, 0)
                         row_layout.setSpacing(2)
 
-                        file_btn = QPushButton(f"📄 {display_name}")
+                        # Per-extension icon — same lookup the real per-item render loop
+                        # uses (app="default" + _icon_key_for_app()'s extension fallback),
+                        # so a .csv/.pdf/etc. gets its own icon_preferences.json entry
+                        # instead of a one-size-fits-all 📄 glyph, the moment one exists.
+                        proj_doc_icon_text = ""
+                        proj_doc_svg_icon = None
+                        if self._icon_key_for_app(app, full_path) in self.APP_INFO:
+                            icon_val = self.APP_INFO[self._icon_key_for_app(app, full_path)]["icon"]
+                            if icon_val.endswith(('.svg', '.png', '.jpg')):
+                                candidate = os.path.join(self.script_dir, icon_val)
+                                if os.path.isfile(candidate):
+                                    proj_doc_svg_icon = candidate
+                            else:
+                                proj_doc_icon_text = icon_val + " "
+
+                        file_btn = QPushButton(f"{proj_doc_icon_text}{display_name}")
+                        if proj_doc_svg_icon:
+                            file_btn.setIcon(QIcon(proj_doc_svg_icon))
+                            file_btn.setIconSize(QSize(16, 16))
                         file_btn.setMinimumHeight(30)
                         file_btn.setStyleSheet(f"""
                             QPushButton {{
@@ -14750,6 +14891,7 @@ function filterAliases(q) {{
                                 color: {self.t('fg_primary')};
                                 border: 1px solid {self.t('border')};
                                 border-radius: {_pf_btn_radius};
+                                font-size: {self._ui_font_size()}px;
                             }}
                             QPushButton:hover {{
                                 background-color: {proj_docs_color};
@@ -14762,6 +14904,31 @@ function filterAliases(q) {{
                             lambda checked=False, p=full_path, a=app: self.open_in_app(p, a)
                         )
                         row_layout.addWidget(file_btn, 1)
+
+                        # "Open externally" — bypasses Focus layout's internal-viewer
+                        # routing (force_external=True) so a .md/.pdf/image always opens
+                        # in its real OS default app, same affordance as the "$_" button
+                        # on alias/run/claude_session items, just generic rather than
+                        # terminal-specific. Inlined styling, not icon_btn_style, for the
+                        # same out-of-scope-variable reason noted on Claude Sessions' own
+                        # external button.
+                        ext_btn = QPushButton("↗")
+                        ext_btn.setMaximumWidth(28)
+                        ext_btn.setMinimumHeight(30)
+                        ext_btn.setToolTip("Open externally (default app)")
+                        ext_btn.setStyleSheet(f"""
+                            QPushButton {{
+                                background-color: {self.t('bg_button')};
+                                color: {self.t('fg_primary')};
+                                border: 1px solid {self.t('border')};
+                                border-radius: {_pf_btn_radius};
+                                font-size: 14px;
+                            }}
+                        """)
+                        ext_btn.clicked.connect(
+                            lambda checked=False, p=full_path, a=app: self.open_in_app(p, a, force_external=True)
+                        )
+                        row_layout.addWidget(ext_btn)
 
                         if self.edit_mode:
                             hide_btn = QPushButton("👁")
@@ -14839,7 +15006,7 @@ function filterAliases(q) {{
                             border-bottom-left-radius: 5px;
                             border-bottom-right-radius: 5px;
                             padding-top: 10px;
-                            background-color: {self.t('bg_purple_light')};
+                            background-color: {self.t('bg_group')};
                             margin-top: 0px;
                         }}
                     """)
@@ -14877,6 +15044,149 @@ function filterAliases(q) {{
                     tagged_group.setLayout(tagged_group_layout)
                     tagged_container_layout.addWidget(tagged_group)
                     column_layout.addWidget(tagged_container)
+
+            # Add Claude Sessions category at the bottom of Column 1 — same guard/placement
+            # reasoning as the Project Documents/Tagged Files blocks above (Resources only
+            # in Focus layout, unconditional in Standard layout): a one-click "run claude
+            # here" launcher for any Docs/Work Folder that has a CLAUDE.md or a
+            # claude--resume-* script directly in it (see
+            # _get_claude_session_category_items()). Self-contained, same reasoning as
+            # those two blocks — these items have no real self.COLUMN_1 backing.
+            if (
+                col_idx == 0 and not hide_launchers_for_folder_panel
+                and not (focus_launcher_tab_active and self.active_launcher_tab == "docs")
+            ):
+                claude_session_items = self._get_claude_session_category_items()
+                if claude_session_items:
+                    claude_container = QWidget()
+                    claude_container_layout = QVBoxLayout(claude_container)
+                    claude_container_layout.setSpacing(0)
+                    claude_container_layout.setContentsMargins(0, 0, 0, 0)
+
+                    claude_header = QPushButton(" Claude Sessions")
+                    claude_header.setMinimumHeight(30)
+                    claude_icon_path = os.path.join(self.script_dir, "assets", "icons", "claude.svg")
+                    if os.path.exists(claude_icon_path):
+                        claude_header.setIcon(QIcon(claude_icon_path))
+                        claude_header.setIconSize(QSize(16, 16))
+                    claude_color = self._claude_session_header_color()
+                    # Same radius_card-in-modern/5px-otherwise rule the real category
+                    # headers use — see the matching comment on the Project Documents
+                    # header above.
+                    _claude_header_radius = self.t('radius_card') if self.current_theme == "modern" else "5px"
+                    claude_header.setStyleSheet(f"""
+                        QPushButton {{
+                            text-align: left;
+                            padding-left: 10px;
+                            background-color: {claude_color};
+                            color: {self.t('fg_on_dark')};
+                            border: 2px solid {claude_color};
+                            border-radius: {_claude_header_radius};
+                            font-weight: bold;
+                            font-size: 12px;
+                        }}
+                        QPushButton:hover {{
+                            background-color: {self.t('bg_category_hover')};
+                            border: 2px solid {self.t('border_dark')};
+                            color: {self.t('fg_on_dark')};
+                        }}
+                    """)
+                    claude_header.setToolTip(
+                        "A CLAUDE.md or claude--resume-* script was found in this project's "
+                        "Docs folder and/or Work Folder — click to start/resume a Claude session there"
+                    )
+                    claude_container_layout.addWidget(claude_header)
+
+                    claude_group = QGroupBox()
+                    claude_group.setStyleSheet(f"""
+                        QGroupBox {{
+                            font-weight: bold;
+                            border: 1px solid {self.t('border')};
+                            border-top: none;
+                            border-top-left-radius: 0px;
+                            border-top-right-radius: 0px;
+                            border-bottom-left-radius: 5px;
+                            border-bottom-right-radius: 5px;
+                            padding-top: 10px;
+                            background-color: {self.t('bg_group')};
+                            margin-top: 0px;
+                        }}
+                    """)
+                    claude_group_layout = QVBoxLayout()
+                    claude_group_layout.setSpacing(3)
+
+                    for display_name, folder_path, app in claude_session_items:
+                        row = QWidget()
+                        row_layout = QHBoxLayout(row)
+                        row_layout.setContentsMargins(0, 0, 0, 0)
+                        row_layout.setSpacing(2)
+
+                        claude_btn = QPushButton(f" {display_name}")
+                        if os.path.exists(claude_icon_path):
+                            claude_btn.setIcon(QIcon(claude_icon_path))
+                            claude_btn.setIconSize(QSize(16, 16))
+                        claude_btn.setMinimumHeight(30)
+                        claude_btn.setStyleSheet(f"""
+                            QPushButton {{
+                                text-align: left;
+                                padding-left: 10px;
+                                background-color: {self.t('bg_button')};
+                                color: {self.t('fg_primary')};
+                                border: 1px solid {self.t('border')};
+                                border-radius: {_pf_btn_radius};
+                                font-size: {self._ui_font_size()}px;
+                            }}
+                            QPushButton:hover {{
+                                background-color: {claude_color};
+                                color: {self.t('fg_on_dark')};
+                                border: 1px solid {claude_color};
+                            }}
+                        """)
+                        claude_btn.setToolTip(f"{folder_path}\n(Opens a terminal here running claude)")
+                        claude_btn.clicked.connect(
+                            lambda checked=False, p=folder_path, a=app: self.open_in_app(p, a)
+                        )
+                        row_layout.addWidget(claude_btn, 1)
+
+                        # Inlined rather than reusing the main category loop's
+                        # icon_btn_style — that local is only ever assigned inside the
+                        # per-item rendering loop above, so it isn't reliably in scope by
+                        # the time this self-contained block runs (e.g. a project with no
+                        # other rendered items at all).
+                        preview_btn = QPushButton("$_")
+                        preview_btn.setMaximumWidth(28)
+                        preview_btn.setMinimumHeight(30)
+                        preview_btn.setToolTip("Open in external terminal")
+                        preview_btn.setStyleSheet(f"""
+                            QPushButton {{
+                                background-color: {self.t('bg_button')};
+                                color: {self.t('fg_primary')};
+                                border: 1px solid {self.t('border')};
+                                border-radius: {_pf_btn_radius};
+                                font-size: 14px;
+                            }}
+                        """)
+                        preview_btn.clicked.connect(
+                            lambda checked=False, p=folder_path, a=app: self.open_in_app(p, a, force_external=True)
+                        )
+                        row_layout.addWidget(preview_btn)
+
+                        if self.edit_mode:
+                            hide_btn = QPushButton("👁")
+                            hide_btn.setFixedWidth(28)
+                            hide_btn.setMinimumHeight(30)
+                            hide_btn.setToolTip("Hide from Claude Sessions")
+                            hide_btn.setStyleSheet(self.get_item_button_style())
+                            hide_btn.clicked.connect(
+                                lambda checked=False, p=folder_path: self._toggle_claude_session_item_hidden(p)
+                            )
+                            row_layout.addWidget(hide_btn)
+
+                        claude_group_layout.addWidget(row)
+
+                    claude_group.setLayout(claude_group_layout)
+                    claude_container_layout.addWidget(claude_group)
+                    column_layout.addWidget(claude_container)
 
             # "N hidden — Manage" — the only way back for items hidden via the inline 👁
             # toggle (see _get_all_hidden_items()/_show_hidden_items_dialog()). Edit-mode
@@ -16628,7 +16938,7 @@ function filterAliases(q) {{
     # Firing a website or a doc open with one click is harmless; silently running several
     # scripts/SSH sessions/backup commands at once is not.
     COMMAND_EXECUTING_APPS = frozenset({
-        'alias', 'run', 'terminal', 'konsole', 'ssh_session', 'ssh_cd_npm',
+        'alias', 'run', 'claude_session', 'terminal', 'konsole', 'ssh_session', 'ssh_cd_npm',
         'npm', 'directorydev', 'terminal_cmd', 'terminal_npm',
         'rsync_backup', 'rsync_backup_id', 'rsync_backup_id_port',
     })
@@ -21305,6 +21615,22 @@ function filterAliases(q) {{
             return
         tab = self.terminal_tabs[self.terminal_active_index]
         shell_cmd = f"cd {shlex.quote(workdir)} && {expanded_cmd}"
+        self._run_in_ttyd_when_ready(tab, shell_cmd)
+
+    def _open_claude_session_launcher_in_console(self, path):
+        """Built-in Terminal-viewer routing for `claude_session`-type launcher items (see
+        open_in_app's "1e. Claude Session handler" branch for the external-launch
+        counterpart). Unlike `run`, `path` here is always the target directory itself (not
+        a command string), so no dirname-of-first-token trick is needed — the workdir IS
+        the item's path. Not gated on Focus layout, same reasoning as
+        _open_alias_launcher_in_console/_open_run_launcher_in_console above."""
+        workdir = os.path.expanduser(path)
+        shell_cmd = self._build_claude_session_shell_cmd(workdir)
+        if self.column2_mode != "console":
+            self.switch_to_viewer_mode("console")
+        if not self._open_terminal_tab(workdir):
+            return
+        tab = self.terminal_tabs[self.terminal_active_index]
         self._run_in_ttyd_when_ready(tab, shell_cmd)
 
     def _show_alias_overflow_menu(self, aliases, anchor_btn):
@@ -27934,6 +28260,9 @@ Project created: {date_str}
             if app == "run" and not force_external and self.resolve_console_backend() == "ttyd" and self._is_viewer_tab_enabled("console"):
                 self._open_run_launcher_in_console(path)
                 return
+            if app == "claude_session" and not force_external and self.resolve_console_backend() == "ttyd" and self._is_viewer_tab_enabled("console"):
+                self._open_claude_session_launcher_in_console(path)
+                return
 
             # Focus layout: route viewable content to internal viewer instead of external apps.
             # force_external=True lets the small icon button bypass this and always launch externally.
@@ -28077,6 +28406,25 @@ Project created: {date_str}
                 cmd = self._get_terminal_command(shell_cmd, hold=False)
                 subprocess.Popen(cmd, start_new_session=True)
                 self.status_label.setText(f"✓ Running: {path}")
+                self.status_label.setStyleSheet("color: #27ae60; margin: 10px; font-weight: bold;")
+                return
+
+            # 1e. Claude Session handler — path = a directory (the Docs/Work Folder a
+            # CLAUDE.md or claude--resume-* script was detected in, see
+            # _get_claude_session_category_items()). Unlike "run" there's no command
+            # embedded in the path itself — the command is resolved fresh at click time via
+            # _build_claude_session_shell_cmd() (bash <resume script> if present, else a
+            # plain "claude"), so a resume script added after this item was first rendered
+            # is picked up automatically on the next click. This is the force_external /
+            # non-ttyd-backend fallback; the common case is routed into the Terminal viewer
+            # above by _open_claude_session_launcher_in_console() instead.
+            if app == "claude_session":
+                _workdir = os.path.expanduser(path)
+                _inner_cmd = self._build_claude_session_shell_cmd(_workdir)
+                shell_cmd = f'cd {shlex.quote(_workdir)} && (trap "exit 0" INT; {_inner_cmd}); exec bash'
+                cmd = self._get_terminal_command(shell_cmd, hold=False)
+                subprocess.Popen(cmd, start_new_session=True)
+                self.status_label.setText(f"✓ Started Claude session in {_workdir}")
                 self.status_label.setStyleSheet("color: #27ae60; margin: 10px; font-weight: bold;")
                 return
 
