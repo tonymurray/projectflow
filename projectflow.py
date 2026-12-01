@@ -3084,7 +3084,7 @@ class ProjectFlowApp(QMainWindow):
 
         self._settings_category_color_swatches = {}
         category_color_rows = [
-            ("project_docs_header_color", "📁 Project Documents", self.t('bg_warning')),
+            ("project_docs_header_color", "Project Documents", self.t('bg_warning')),
             ("tagged_files_header_color", "🏷️ Tagged Files", self.t('bg_purple')),
             ("claude_session_header_color", "Claude Sessions", self.t('bg_green_2')),
         ]
@@ -4261,6 +4261,13 @@ class ProjectFlowApp(QMainWindow):
                         buckets['Docs'].append(item)
                         self._group_view_origin[id(item)] = (category_name, idx)
                     continue
+                # Promoted category (Focus layout only — see _promoted_category_name()):
+                # has its own dedicated Launcher Tab Bar tab instead, so it's excluded from
+                # Resources entirely. Standard layout has no such tab to put it in, so it
+                # stays in Resources there even if a promoted_category reference exists
+                # (e.g. the project was last edited in Focus layout).
+                if self.layout_mode == "focus" and category_name == self._promoted_category_name():
+                    continue
                 has_visible_resource_item = False
                 for idx, item in enumerate(items):
                     path = item[1]
@@ -5206,6 +5213,24 @@ class ProjectFlowApp(QMainWindow):
         # order rather than a fixed order baked in at construction time.
         form_layout.addRow(field_label("Default Launcher Tab:"), self._proj_default_launcher_tab)
 
+        # Docs/Resources combine override (Focus layout; see UI Features -> Launcher Tab
+        # Bar) — the project value wins outright over the global Settings -> Features
+        # checkboxes when set (see _resolve_docs_resources_tabs()). Items are fixed
+        # (unlike the tab-order-driven combos above/below), so built once here rather
+        # than in _populate_settings_form().
+        self._proj_docs_resources_mode = QComboBox()
+        self._proj_docs_resources_mode.addItem("Follow global default", None)
+        self._proj_docs_resources_mode.addItem("Always combine", "combine")
+        self._proj_docs_resources_mode.addItem("Always separate", "separate")
+        form_layout.addRow(field_label("Docs/Resources Tabs:"), self._proj_docs_resources_mode)
+
+        # Promoted category tab (Focus layout only) — gives one real category its own
+        # Launcher Tab Bar tab, removed from the Resources bucket while promoted (see
+        # _promoted_category_name()). Items populated in _populate_settings_form() from
+        # the live self.COLUMN_1, same reasoning as Default Launcher Tab above.
+        self._proj_promoted_category = QComboBox()
+        form_layout.addRow(field_label("Promoted Category Tab:"), self._proj_promoted_category)
+
         # Default Viewer Tab (label only — "Viewer" alone was ambiguous next to "Default
         # Launcher Tab" above; internal attribute/values unchanged)
         self._proj_default_viewer = QComboBox()
@@ -5287,7 +5312,8 @@ class ProjectFlowApp(QMainWindow):
         # "Documents" into one combined button instead of two redundant ones — see
         # _build_folder_shortcuts_row().
         work_folder_actions_row = QHBoxLayout()
-        self._proj_use_docs_as_work_btn = QPushButton("📁 Use Documents Folder")
+        self._proj_use_docs_as_work_btn = QPushButton(" Use Documents Folder")
+        self._proj_use_docs_as_work_btn.setIcon(self._blue_folder_icon())
         self._proj_use_docs_as_work_btn.setToolTip(
             "Point the Work Folder at this project's own documents/<project-name>/ folder — "
             "useful for a documents-only project with no separate working files"
@@ -5418,6 +5444,8 @@ class ProjectFlowApp(QMainWindow):
         self._proj_trust_shared.toggled.connect(self._mark_settings_form_dirty)
         self._proj_default_viewer.currentTextChanged.connect(self._mark_settings_form_dirty)
         self._proj_default_launcher_tab.currentTextChanged.connect(self._mark_settings_form_dirty)
+        self._proj_docs_resources_mode.currentTextChanged.connect(self._mark_settings_form_dirty)
+        self._proj_promoted_category.currentTextChanged.connect(self._mark_settings_form_dirty)
 
         self._style_settings_form()
 
@@ -5482,6 +5510,7 @@ class ProjectFlowApp(QMainWindow):
 
         for widget in (
             self._proj_project_name, self._proj_default_viewer, self._proj_default_launcher_tab,
+            self._proj_docs_resources_mode, self._proj_promoted_category,
             self._proj_pdf_file, self._proj_webview_url, self._proj_image_file,
             self._proj_console_path, self._proj_folder_path,
             self._proj_kimai_project_id,
@@ -5575,11 +5604,36 @@ class ProjectFlowApp(QMainWindow):
         # Rebuild both dropdowns' item lists from the live (possibly drag-reordered) tab
         # order every time this form is populated, so they never drift out of sync with
         # the actual tab rows the way two independently-hardcoded lists used to.
-        launcher_tab_ids = ["docs", "resources", "files", "apps"]
+        # Default Launcher Tab uses addItem(label, id) rather than plain addItems() so the
+        # "promoted" id (when present) can show the real category name instead of the
+        # literal word "promoted" — currentData()/findData() read/restore the underlying
+        # id, same contract as the two new combos below.
+        enabled_launcher_ids = self._enabled_launcher_tab_ids()
+        ordered_launcher_ids = self._ordered_tab_ids("launcher_tab_order", enabled_launcher_ids, enabled_launcher_ids)
+        promoted_label = self._promoted_category_name()
         self._proj_default_launcher_tab.clear()
-        self._proj_default_launcher_tab.addItems(
-            [""] + self._ordered_tab_ids("launcher_tab_order", launcher_tab_ids, self._enabled_launcher_tab_ids())
+        self._proj_default_launcher_tab.addItem("", None)
+        for tid in ordered_launcher_ids:
+            self._proj_default_launcher_tab.addItem(promoted_label if tid == "promoted" else tid, tid)
+
+        self._proj_docs_resources_mode.setCurrentIndex(
+            self._proj_docs_resources_mode.findData(getattr(self, 'config_docs_resources_mode', None))
         )
+
+        # Rebuilt fresh every populate (same reasoning as the launcher/viewer tab combos
+        # above) so an add/rename/delete elsewhere never leaves this stale.
+        real_category_names = [
+            cn for cat_dict in self.COLUMN_1 for cn in cat_dict.keys()
+            if cn not in ("Docs", "Documentation")
+        ]
+        self._proj_promoted_category.clear()
+        self._proj_promoted_category.addItem("(None)", None)
+        for name in real_category_names:
+            self._proj_promoted_category.addItem(name, name)
+        self._proj_promoted_category.setCurrentIndex(
+            self._proj_promoted_category.findData(getattr(self, 'config_promoted_category', None))
+        )
+
         viewer_tab_canonical = list(self._TAB_ORDER_CONFIG[DraggableTabButton.VIEWER_TAB_MIME][1])
         # "alltodo"/"allresources" are excluded from this dropdown deliberately — their
         # content is identical regardless of which project is "current," so a
@@ -5594,7 +5648,9 @@ class ProjectFlowApp(QMainWindow):
         )
 
         self._proj_default_viewer.setCurrentText(getattr(self, 'config_column2_default', None) or "")
-        self._proj_default_launcher_tab.setCurrentText(getattr(self, 'config_launcher_tab_default', None) or "")
+        self._proj_default_launcher_tab.setCurrentIndex(
+            self._proj_default_launcher_tab.findData(getattr(self, 'config_launcher_tab_default', None))
+        )
 
         self._proj_pdf_file.setText(getattr(self, 'config_pdf_file', None) or "")
         self._proj_webview_url.setText(getattr(self, 'config_webview_url', None) or "")
@@ -6978,7 +7034,25 @@ class ProjectFlowApp(QMainWindow):
                 # apart from "the user just deliberately repinned the default right here" —
                 # same fix as Kickstart's own website-pin checkbox (_apply_kickstart_selections()).
                 self.column2_mode = self.config_column2_default
-            self.config_launcher_tab_default = self._proj_default_launcher_tab.currentText() or None
+            self.config_launcher_tab_default = self._proj_default_launcher_tab.currentData() or None
+            if self.config_launcher_tab_default:
+                # Switch the active launcher tab immediately too — same reasoning as the
+                # viewer default above (a pre-existing asymmetry: this field used to only
+                # take effect on the next genuine project switch/reload, per
+                # load_config()'s own `if is_project_switch:` gate on reapplying
+                # launcher_tab_default, unlike column2_default's immediate-apply right
+                # above it, found while wiring up the new promoted-category tab).
+                self.active_launcher_tab = self.config_launcher_tab_default
+
+            self.config_docs_resources_mode = self._proj_docs_resources_mode.currentData() or None
+
+            selected_promoted = self._proj_promoted_category.currentData() or None
+            # A category can't sensibly be both pooled into Docs and have its own
+            # dedicated tab — see _toggle_docs_bucket_for_category() for the reverse case.
+            if selected_promoted and selected_promoted in self.docs_categories:
+                self.docs_categories.discard(selected_promoted)
+                self._persist_docs_categories()
+            self.config_promoted_category = selected_promoted
             self.config_pdf_file = self._proj_pdf_file.text().strip() or None
             self.config_webview_url = self._proj_webview_url.text().strip() or None
             self.config_image_file = self._proj_image_file.text().strip() or None
@@ -7298,6 +7372,16 @@ class ProjectFlowApp(QMainWindow):
                 config_data["launcher_tab_default"] = self.config_launcher_tab_default
             elif "launcher_tab_default" in config_data:
                 del config_data["launcher_tab_default"]
+
+            if self.config_docs_resources_mode:
+                config_data["docs_resources_mode"] = self.config_docs_resources_mode
+            elif "docs_resources_mode" in config_data:
+                del config_data["docs_resources_mode"]
+
+            if self.config_promoted_category:
+                config_data["promoted_category"] = self.config_promoted_category
+            elif "promoted_category" in config_data:
+                del config_data["promoted_category"]
 
             if self.config_pdf_file:
                 config_data["pdf_file"] = self.config_pdf_file
@@ -7901,6 +7985,13 @@ StartupNotify=true
             self.docs_categories.discard(category_name)
         else:
             self.docs_categories.add(category_name)
+            # A category can't sensibly be both pooled into Docs and have its own
+            # dedicated Launcher Tab Bar tab — see _promoted_category_name(). Promoting
+            # the reverse case is handled where it's promoted (Project Settings' Save
+            # handler).
+            if category_name == getattr(self, 'config_promoted_category', None):
+                self.config_promoted_category = None
+                self._save_promoted_category_to_config()
         self._persist_docs_categories()
         self.refresh_projects()
 
@@ -7912,6 +8003,36 @@ StartupNotify=true
             self.docs_categories.discard(old_name)
             self.docs_categories.add(new_name)
             self._persist_docs_categories()
+
+    def _save_promoted_category_to_config(self):
+        """Write self.config_promoted_category to the active project's own config file —
+        plain read-modify-write, mirrors _save_layout_mode_to_config()/
+        _persist_docs_categories(). Used by the rename/delete sync paths below, which fire
+        outside the Settings-form Save flow and must not blast every other in-memory
+        self.config_* field's current value into the file as a side effect."""
+        if not getattr(self, 'current_config_file', None):
+            return
+        try:
+            config_data = {}
+            if os.path.exists(self.current_config_file):
+                with open(self.current_config_file, 'r') as f:
+                    config_data = json.load(f)
+            if self.config_promoted_category:
+                config_data['promoted_category'] = self.config_promoted_category
+            else:
+                config_data.pop('promoted_category', None)
+            with open(self.current_config_file, 'w') as f:
+                json.dump(config_data, f, indent=2)
+        except Exception as e:
+            print(f"Error saving promoted_category: {e}")
+
+    def _sync_promoted_category_rename(self, old_name, new_name):
+        """Keep the per-project promoted-category pin in sync on rename — called from
+        rename_category_from_edit() before save_config_to_json(). A no-op unless the
+        renamed category is the currently promoted one."""
+        if getattr(self, 'config_promoted_category', None) == old_name:
+            self.config_promoted_category = new_name
+            self._save_promoted_category_to_config()
 
     def _save_active_launcher_tab_to_config(self):
         """Persist the active Focus-layout launcher tab (Files/Docs/Resources/Apps) into
@@ -8121,6 +8242,11 @@ StartupNotify=true
                 self.config_column2_default = config_data.get('column2_default', None)
                 # Load pinned default Focus-layout launcher tab, if any
                 self.config_launcher_tab_default = config_data.get('launcher_tab_default', None)
+                # Per-project Docs/Resources combine override (see _resolve_docs_resources_tabs())
+                # and the promoted-category tab slot (see _promoted_category_name()) — both
+                # None/absent means "no override" (follow global default / nothing promoted).
+                self.config_docs_resources_mode = config_data.get('docs_resources_mode', None)
+                self.config_promoted_category = config_data.get('promoted_category', None)
                 # Load per-config terminal override
                 self.config_terminal = config_data.get('terminal', None)
                 # Load project-local notes file path if specified
@@ -8236,6 +8362,8 @@ StartupNotify=true
                 self.config_folder_path = None
                 self.config_column2_default = None
                 self.config_launcher_tab_default = None
+                self.config_docs_resources_mode = None
+                self.config_promoted_category = None
                 self.config_terminal = None
                 self.config_browser_new_tab = None
                 self.config_notes_file = None
@@ -12501,7 +12629,10 @@ function filterAliases(q) {{
 
     def _is_launcher_tab_enabled(self, tab_id):
         """Settings -> Features gate for the Launcher Tab Bar (Docs/Resources/Files/Apps).
-        Global/machine-wide (settings['disabled_launcher_tabs']), not per-project."""
+        Global/machine-wide (settings['disabled_launcher_tabs']), not per-project. Note:
+        Docs/Resources visibility is actually resolved via _resolve_docs_resources_tabs()
+        (which layers a per-project override on top of this same global list) — this raw
+        gate is still used directly for Files/Apps, which stay global-only by design."""
         return tab_id not in self.settings.get("disabled_launcher_tabs", [])
 
     def _is_viewer_tab_enabled(self, tab_id):
@@ -12512,11 +12643,57 @@ function filterAliases(q) {{
             return False
         return tab_id not in self.settings.get("disabled_viewer_tabs", [])
 
+    def _resolve_docs_resources_tabs(self):
+        """Which of {"docs","resources"} render as separate Launcher Tab Bar tabs for the
+        active project: the per-project override (config_docs_resources_mode, set via the
+        Project Settings "Docs/Resources Tabs" dropdown) wins outright over the global
+        Settings -> Features checkboxes when set — same precedence as _get_browser_new_tab().
+        "combine" always folds Resources into Docs (not the reverse) — deterministic, and
+        Docs is the more identifiable of the two tabs regardless of which combination of
+        global checkboxes would otherwise have produced today's merged state."""
+        mode = getattr(self, 'config_docs_resources_mode', None)
+        if mode == "separate":
+            return {"docs", "resources"}
+        if mode == "combine":
+            return {"docs"}
+        disabled = self.settings.get("disabled_launcher_tabs", [])
+        return {t for t in ("docs", "resources") if t not in disabled}
+
+    def _promoted_category_name(self):
+        """Per-project promoted-category pin (config_promoted_category), validated against
+        the project's CURRENT real category names — a stale reference (renamed outside
+        _sync_promoted_category_rename()'s path, or deleted, e.g. hand-edited JSON) is
+        treated as unset here rather than rendering a broken tab. Every other read of the
+        promoted tab goes through this one chokepoint (the tab-bar builder, the
+        column_categories dispatch, _build_grouped_categories(), _enabled_launcher_tab_ids())
+        — see _sync_promoted_category_rename()/delete_category() for the normal,
+        non-stale update path. Focus-layout only concept; Standard layout has no tab row
+        to promote into, so callers there never ask."""
+        name = getattr(self, 'config_promoted_category', None)
+        if not name:
+            return None
+        real_names = {cn for cat_dict in self.COLUMN_1 for cn in cat_dict.keys()}
+        return name if name in real_names else None
+
     def _enabled_launcher_tab_ids(self):
-        """Canonical-order launcher tab ids currently enabled, per _is_launcher_tab_enabled().
-        Used as a fallback target when active_launcher_tab/launcher_tab_default points at a
-        tab that's since been globally hidden (see load_config())."""
-        return [t for t in ["docs", "resources", "files", "apps"] if self._is_launcher_tab_enabled(t)]
+        """Canonical-order launcher tab ids currently available for the active project.
+        Docs/Resources honor this project's combine/separate override (see
+        _resolve_docs_resources_tabs()); "promoted" appears only when this project has a
+        category currently promoted (see _promoted_category_name()); Files/Apps stay
+        global-only (Settings -> Features) — no per-project override for those two, by
+        design. Doubles as both the canonical_order AND valid_ids argument everywhere this
+        feeds _ordered_tab_ids() — safe, since that function's backfill loop only ever
+        positions ids that are already in valid_ids, so pre-filtering the canonical list
+        down to exactly the currently-valid ids changes nothing about the relative order
+        it produces. Also used as the fallback target when active_launcher_tab/
+        launcher_tab_default points at a tab that's since become unavailable (see
+        load_config())."""
+        shown = self._resolve_docs_resources_tabs()
+        ids = [t for t in ("docs", "resources") if t in shown]
+        if self._promoted_category_name():
+            ids.append("promoted")
+        ids += [t for t in ("files", "apps") if self._is_launcher_tab_enabled(t)]
+        return ids
 
     def _save_viewer_tab_order_to_config(self, order):
         """Persist the per-project viewer tab order into the active project's own
@@ -12546,9 +12723,15 @@ function filterAliases(q) {{
         the viewer tab row (per-project, see config_viewer_tab_order — falls back to
         the global preference only when THIS project hasn't customized its own order
         yet) via DraggableTabButton.dropEvent() — mirrors _reorder_colors() above."""
-        setting_key, canonical_order = self._TAB_ORDER_CONFIG[mime_type]
+        setting_key, static_canonical_order = self._TAB_ORDER_CONFIG[mime_type]
         is_viewer_row = mime_type == DraggableTabButton.VIEWER_TAB_MIME
         project_order = getattr(self, 'config_viewer_tab_order', None) if is_viewer_row else None
+        # Launcher row: use the live, per-project-aware id list (not the static 4-id
+        # class constant) so a currently-promoted "promoted" tab is a recognized valid id
+        # here too — otherwise it would get silently stripped from the saved global
+        # launcher_tab_order every time a DIFFERENT tab is dragged (see
+        # _enabled_launcher_tab_ids()).
+        canonical_order = static_canonical_order if is_viewer_row else self._enabled_launcher_tab_ids()
         order = self._ordered_tab_ids(setting_key, canonical_order, canonical_order, project_order=project_order)
         if moved_id in order:
             order.remove(moved_id)
@@ -13662,17 +13845,16 @@ function filterAliases(q) {{
             # per-item grouped_active check below and "A real 'Docs' category" in CLAUDE.md.
             # Standard layout's legacy group_by_type toggle mirrors this same split.
             focus_launcher_tab_active = col_idx == 0 and self.layout_mode == "focus" and (
-                not self.edit_mode or self.active_launcher_tab in ("docs", "resources")
+                not self.edit_mode or self.active_launcher_tab in ("docs", "resources", "promoted")
             )
-            # True when exactly one of Docs/Resources is hidden via Settings -> Features
-            # (never both — enforced by that dialog's own live safeguard). The surviving
-            # tab then shows both buckets stacked in one view, reusing the identical
-            # unfiltered _build_grouped_categories() call Standard layout's own
-            # group_by_type "else" branch below already uses for the same purpose.
-            docs_resources_merged = (
-                ("docs" in self.settings.get("disabled_launcher_tabs", []))
-                != ("resources" in self.settings.get("disabled_launcher_tabs", []))
-            )
+            # True when exactly one of Docs/Resources renders as a separate tab for this
+            # project — either because Settings -> Features globally hides one, or because
+            # this project's own combine/separate override says so (see
+            # _resolve_docs_resources_tabs()). The surviving tab then shows both buckets
+            # stacked in one view, reusing the identical unfiltered
+            # _build_grouped_categories() call Standard layout's own group_by_type "else"
+            # branch below already uses for the same purpose.
+            docs_resources_merged = len(self._resolve_docs_resources_tabs()) == 1
             if focus_launcher_tab_active:
                 if self.active_launcher_tab == "resources":
                     column_categories = (
@@ -13684,6 +13866,13 @@ function filterAliases(q) {{
                         self._build_grouped_categories() if docs_resources_merged
                         else [c for c in self._build_grouped_categories() if "AI" in c or "Docs" in c]
                     )
+                elif self.active_launcher_tab == "promoted":
+                    # A real, promoted category (see _promoted_category_name()) — rendered
+                    # straight from self.COLUMN_1, not the pooled _build_grouped_categories()
+                    # output, so it gets full editing for free via the same category-render
+                    # loop Resources already uses below.
+                    promoted_name = self._promoted_category_name()
+                    column_categories = [c for c in self.COLUMN_1 if promoted_name in c] if promoted_name else []
                 elif not self.edit_mode:
                     column_categories = []  # "files" / "apps" — panel built directly, no categories
                 # else: edit_mode and tab is "files"/"apps" — falls through, column_categories
@@ -13863,11 +14052,17 @@ function filterAliases(q) {{
                         launcher_tab_defs = {
                             "docs": ("Docs", "Local documentation files (.md/.html/.pdf/.txt)"),
                             "resources": ("Resources", "Websites and everything else"),
+                            # Only ever actually rendered when "promoted" is in
+                            # launcher_tab_ids below, which only happens when
+                            # _promoted_category_name() resolves — the "or ''" fallback
+                            # here is never user-visible.
+                            "promoted": (self._promoted_category_name() or "", "Promoted category — see Project Settings"),
                             "files": ("Files", "Browse files (opens into the viewer)"),
                             "apps": ("Apps", "Applications relevant to this project"),
                         }
+                        enabled_launcher_ids = self._enabled_launcher_tab_ids()
                         launcher_tab_ids = self._ordered_tab_ids(
-                            "launcher_tab_order", list(launcher_tab_defs.keys()), self._enabled_launcher_tab_ids()
+                            "launcher_tab_order", enabled_launcher_ids, enabled_launcher_ids
                         )
                         for tab_id in launcher_tab_ids:
                             tab_label, tab_tooltip = launcher_tab_defs[tab_id]
@@ -13906,7 +14101,10 @@ function filterAliases(q) {{
                             pin_tab_btn.setIconSize(QSize(16, 16))
                         pin_tab_btn.setFixedWidth(28)
                         pin_tab_btn.setMinimumHeight(_pf_btn_min_height)
-                        pin_tab_btn.setToolTip(f"Pin \"{self.active_launcher_tab.title()}\" as default launcher tab for this project")
+                        pin_tab_label = launcher_tab_defs.get(
+                            self.active_launcher_tab, (self.active_launcher_tab.title(),)
+                        )[0]
+                        pin_tab_btn.setToolTip(f"Pin \"{pin_tab_label}\" as default launcher tab for this project")
                         pin_tab_btn.setStyleSheet(launcher_tab_style)
                         pin_tab_btn.clicked.connect(self._set_launcher_tab_as_default)
                         launcher_tabs_layout.addWidget(pin_tab_btn)
@@ -13995,6 +14193,13 @@ function filterAliases(q) {{
                         # tooltips, since that ambiguity was real there too.
                         focus_docs_tab = self.layout_mode == "focus" and self.active_launcher_tab == "docs" and not docs_resources_merged
                         focus_resources_tab = self.layout_mode == "focus" and self.active_launcher_tab == "resources" and not docs_resources_merged
+                        # The promoted tab (see _promoted_category_name()) is a plain real
+                        # category shown alone — like any single Resources category, it has
+                        # no dedicated "file directly into THIS category" button of its own
+                        # (just "+ Add"/drag-drop/per-item actions), so these three
+                        # Docs/Resources-specific buttons are hidden there entirely rather
+                        # than defaulting to "show all" the way the merged case does.
+                        focus_promoted_tab = self.layout_mode == "focus" and self.active_launcher_tab == "promoted"
 
                         # Create a brand-new, blank markdown document directly in this
                         # project's documents folder, filed under Docs — the
@@ -14002,7 +14207,7 @@ function filterAliases(q) {{
                         # own "＋ New" buttons, which create a blank file the same way but
                         # file it under Notes/Documents instead. Docs-only
                         # (like Upload Doc), so it shares that button's Resources-tab gate.
-                        if not focus_resources_tab:
+                        if not focus_resources_tab and not focus_promoted_tab:
                             create_doc_btn = QPushButton("📄 Create")
                             create_doc_btn.setMinimumHeight(_pf_btn_min_height)
                             create_doc_btn.setToolTip("Create a new markdown document in this project's Documents folder — gets added to Docs")
@@ -14016,7 +14221,7 @@ function filterAliases(q) {{
                         # rather than copying an existing one in). Upload Doc files under
                         # Docs, Upload File under Documents/Resources — see
                         # upload_document_to_project()/upload_file_to_project().
-                        if not focus_resources_tab:
+                        if not focus_resources_tab and not focus_promoted_tab:
                             upload_doc_btn = QPushButton("⬆ Upload Doc")
                             upload_doc_btn.setMinimumHeight(_pf_btn_min_height)
                             upload_doc_btn.setToolTip("Upload a file into this project — gets added to Docs")
@@ -14024,7 +14229,7 @@ function filterAliases(q) {{
                             upload_doc_btn.clicked.connect(self.upload_document_to_project)
                             header_layout.addWidget(upload_doc_btn)
 
-                        if not focus_docs_tab:
+                        if not focus_docs_tab and not focus_promoted_tab:
                             upload_file_btn = QPushButton("⬆ Upload File")
                             upload_file_btn.setMinimumHeight(_pf_btn_min_height)
                             upload_file_btn.setToolTip("Upload a file into this project — gets added to Resources")
@@ -14792,7 +14997,7 @@ function filterAliases(q) {{
             # self.COLUMN_1 backing to drag/rename/delete — only AI/real items do.
             if (
                 col_idx == 0 and not hide_launchers_for_folder_panel
-                and not (focus_launcher_tab_active and self.active_launcher_tab == "docs")
+                and not (focus_launcher_tab_active and self.active_launcher_tab in ("docs", "promoted"))
             ):
                 project_doc_items = self._get_project_documents_category_items()
                 if project_doc_items:
@@ -14956,7 +15161,7 @@ function filterAliases(q) {{
             # Tagged Files still renders once, below whatever categories are shown.
             if (
                 col_idx == 0 and not hide_launchers_for_folder_panel
-                and not (focus_launcher_tab_active and self.active_launcher_tab == "docs")
+                and not (focus_launcher_tab_active and self.active_launcher_tab in ("docs", "promoted"))
             ):
                 tagged_files = self.get_tagged_files()
                 if tagged_files:
@@ -15028,6 +15233,7 @@ function filterAliases(q) {{
                                 color: {self.t('fg_primary')};
                                 border: 1px solid {self.t('border')};
                                 border-radius: {_pf_btn_radius};
+                                font-size: {self._ui_font_size()}px;
                             }}
                             QPushButton:hover {{
                                 background-color: {tagged_files_color};
@@ -15054,7 +15260,7 @@ function filterAliases(q) {{
             # those two blocks — these items have no real self.COLUMN_1 backing.
             if (
                 col_idx == 0 and not hide_launchers_for_folder_panel
-                and not (focus_launcher_tab_active and self.active_launcher_tab == "docs")
+                and not (focus_launcher_tab_active and self.active_launcher_tab in ("docs", "promoted"))
             ):
                 claude_session_items = self._get_claude_session_category_items()
                 if claude_session_items:
@@ -15220,8 +15426,11 @@ function filterAliases(q) {{
             # anything meaningful the way it does for Resources. A "Scan for docs" button
             # (same action as the Project Settings viewer's own, see _build_settings_form())
             # takes its place instead, since that's the action actually useful on this tab.
+            # Same reasoning extends to the promoted-category tab (see
+            # _promoted_category_name()): it's backed by one fixed real category too, so a
+            # category added here would be invisible on this tab (only Resources shows it).
             is_docs_tab_editing = (
-                focus_launcher_tab_active and self.active_launcher_tab == "docs" and self.edit_mode
+                focus_launcher_tab_active and self.active_launcher_tab in ("docs", "promoted") and self.edit_mode
             )
             if self.edit_mode and not is_docs_tab_editing:
                 add_category_btn = QPushButton("➕ Add Category")
@@ -18834,8 +19043,10 @@ function filterAliases(q) {{
         bucket_action = None
         if category_name not in ("Docs", "Documentation"):
             in_docs_bucket = category_name in self.docs_categories
-            bucket_label = "📂  Move to Resources" if in_docs_bucket else "📄  Move to Docs"
-            bucket_action = menu.addAction(bucket_label)
+            if in_docs_bucket:
+                bucket_action = menu.addAction(self._blue_folder_icon(), "  Move to Resources")
+            else:
+                bucket_action = menu.addAction("📄  Move to Docs")
 
         rename_action = menu.addAction("✏️  Rename")
         delete_action = menu.addAction("🗑  Delete")
@@ -19018,6 +19229,7 @@ function filterAliases(q) {{
 
         self._sync_open_all_category_rename(old_name, new_name)
         self._sync_docs_categories_rename(old_name, new_name)
+        self._sync_promoted_category_rename(old_name, new_name)
         self.save_config_to_json()
 
     def rename_category(self, col_idx, old_name, new_name):
@@ -19059,6 +19271,10 @@ function filterAliases(q) {{
             if category_name in self.docs_categories:
                 self.docs_categories.discard(category_name)
                 self._persist_docs_categories()
+
+            if category_name == getattr(self, 'config_promoted_category', None):
+                self.config_promoted_category = None
+                self._save_promoted_category_to_config()
 
             self.save_config_to_json()
             self.refresh_projects()

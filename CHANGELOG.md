@@ -2,6 +2,18 @@
 
 All notable changes to ProjectFlow are documented here. This project doesn't use semantic versioning; entries are grouped by date.
 
+## 2026-12-01 (Desktop: per-project Docs/Resources combine override + promoted-category launcher tab; yellow-folder-icon and launcher text-size fixes)
+
+### Added
+- **Per-project Docs/Resources combine override** (`docs_resources_mode`, Project Settings viewer → "Docs/Resources Tabs"): the Focus-layout Launcher Tab Bar's existing global Settings → Features checkboxes still set the machine-wide default for whether Docs and Resources are separate tabs or merged into one, but a project can now override that outright (Follow global default / Always combine / Always separate) — the project's own choice always wins, same precedence as `browser_new_tab`/`terminal`.
+- **Promoted-category launcher tab** (`promoted_category`, Project Settings viewer → "Promoted Category Tab", Focus layout only): gives one real category its own dedicated tab in the Launcher Tab Bar, rendered through the exact same category-editing path Resources already uses (full add/rename/delete/drag-reorder), and removed from the Resources bucket while promoted so it's never listed twice. Capped at one per project (a scalar setting). Mutually exclusive with a category's `docs_categories` ("pooled into Docs") flag — promoting a category clears the other, and vice versa. Kept in sync automatically on rename; cleared automatically on delete; a stale reference (e.g. hand-edited JSON) is treated as unset rather than rendering a broken tab. Text-only tab label (no icon asset) showing the category's own name.
+
+### Fixed
+- **Tagged Files launcher items rendered at the app's larger default Qt font instead of matching every other launcher button** — now sets `font-size` explicitly, same as Project Documents/Claude Sessions items were already fixed to do.
+- **Yellow/manila folder emoji in two more UI spots** this app otherwise avoids everywhere else: the "Use Documents Folder" button in Project Settings (now the app's own blue SVG folder icon) and the category right-click menu's "Move to Resources" action (same fix); a Settings → Themes color-picker row label also dropped its decorative 📁 for consistency.
+- **Pre-existing asymmetry found while building the promoted-category tab**: saving a new "Default Launcher Tab" from the Project Settings form updated the *viewer* default immediately but only applied the *launcher tab* default on the next real project switch/reload. Now applies immediately, matching the viewer field's own behavior.
+- **A latent drag-and-drop bug that would have surfaced with the new promoted tab**: `_reorder_tab_button()` used a static, fixed 4-id list as its own ordering reference regardless of which launcher tabs actually exist for the current project, which would have silently dropped a promoted tab out of the saved global tab order every time a *different* tab was dragged. Now uses the live, per-project-aware id list instead.
+
 ## 2026-11-30 (Desktop: new automatic "Claude Sessions" launcher category; Project Documents polish)
 
 ### Added
