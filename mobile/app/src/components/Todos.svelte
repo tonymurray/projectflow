@@ -1,18 +1,23 @@
 <script>
+  import { get } from 'svelte/store';
   import {
     allTodos, todosLoading, todosError, showCompletedTodos, projects, activeProject,
     loadAllTodos, toggleTodoTask, renameTodoTask, addTodoTask, selectProject,
-    focusAddTaskSignal,
+    offline, queueOperation,
   } from '../lib/store.js';
+  import { isOfflineish, NetworkError } from '../lib/webdav.js';
   import Icon from './Icon.svelte';
 
-  let addInputEl;
-  // Bumped by the Todos FAB (Main.svelte) — scrolls/focuses the Add Task input rather
-  // than duplicating addTodoTask's logic, so the FAB is purely a focus affordance and
-  // the actual add flow stays in exactly one place (handleAdd below).
-  $: if ($focusAddTaskSignal && addInputEl) {
-    addInputEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    addInputEl.focus();
+  // Transient "queued while offline" confirmation — separate from $todosError (which
+  // is red/persistent-until-dismissed); this is informational, not an error, and
+  // clears itself after a few seconds. Reset on every new attempt rather than
+  // stacking a second timer on top of an unexpired one.
+  let queuedMsg = null;
+  let queuedMsgTimer = null;
+  function showQueuedMsg(text) {
+    queuedMsg = text;
+    clearTimeout(queuedMsgTimer);
+    queuedMsgTimer = setTimeout(() => { queuedMsg = null; }, 3000);
   }
 
   // Loads once on first mount (the component is destroyed/recreated every time the
@@ -86,19 +91,41 @@
     const title = newTitle.trim();
     if (!title) return;
     const target = targetFilename ? $projects.find(p => p.filename === targetFilename) : null;
+    const proj = target || $activeProject;
+    const op = { type: 'todo', action: 'add', projectFilename: proj.filename, projectName: proj.name, title };
     try {
+      if (get(offline)) throw new NetworkError('offline'); // already known offline — skip the doomed attempt
       await addTodoTask(target, title);
       newTitle = '';
     } catch (e) {
-      todosError.set(e.message || 'Could not add task');
+      if (isOfflineish(e)) {
+        offline.set(true); // let the rest of the app's offline UI notice immediately too
+        queueOperation(op);
+        showQueuedMsg('Queued — will sync when back online');
+        newTitle = '';
+      } else {
+        todosError.set(e.message || 'Could not add task');
+      }
     }
   }
 
   async function handleToggle(group, item) {
+    const op = {
+      type: 'todo', action: 'toggle',
+      projectFilename: group.project.filename, projectName: group.project.name,
+      lineIndex: item.lineIndex, text: item.text,
+    };
     try {
+      if (get(offline)) throw new NetworkError('offline');
       await toggleTodoTask(group.project, item.lineIndex, item.text);
     } catch (e) {
-      todosError.set(e.message || 'Could not update task');
+      if (isOfflineish(e)) {
+        offline.set(true);
+        queueOperation(op);
+        showQueuedMsg('Queued — will sync when back online');
+      } else {
+        todosError.set(e.message || 'Could not update task');
+      }
     }
   }
 
@@ -116,10 +143,22 @@
     editingKey = null;
     const text = editText.trim();
     if (!text || text === item.text) return; // unchanged or emptied — not worth a write
+    const op = {
+      type: 'todo', action: 'rename',
+      projectFilename: group.project.filename, projectName: group.project.name,
+      lineIndex: item.lineIndex, oldText: item.text, newText: text,
+    };
     try {
+      if (get(offline)) throw new NetworkError('offline');
       await renameTodoTask(group.project, item.lineIndex, item.text, text);
     } catch (e) {
-      todosError.set(e.message || 'Could not rename task');
+      if (isOfflineish(e)) {
+        offline.set(true);
+        queueOperation(op);
+        showQueuedMsg('Queued — will sync when back online');
+      } else {
+        todosError.set(e.message || 'Could not rename task');
+      }
     }
   }
 </script>
@@ -145,7 +184,6 @@
       type="text"
       placeholder="New task…"
       bind:value={newTitle}
-      bind:this={addInputEl}
       on:keydown={e => e.key === 'Enter' && handleAdd()}
     />
     <div class="add-row-bottom">
@@ -158,6 +196,10 @@
       <button class="add-btn" on:click={handleAdd}>Add</button>
     </div>
   </div>
+
+  {#if queuedMsg}
+    <div class="queued-banner"><Icon name="share" size="0.9em" /> {queuedMsg}</div>
+  {/if}
 
   {#if $todosError}
     <div class="error-banner">
@@ -331,6 +373,13 @@
   }
   .error-banner span { flex: 1; }
   .error-banner .dismiss-btn { background: none; border: none; color: var(--t-error); display: flex; }
+
+  .queued-banner {
+    display: flex; align-items: center; gap: 8px;
+    background: var(--m3-primary-container); color: var(--m3-on-primary-container);
+    font-size: 0.8rem; line-height: 1.35;
+    padding: 8px 12px; border-radius: var(--radius-sm); margin-bottom: 10px;
+  }
 
   .empty { color: var(--t-ghost); font-size: 0.9rem; padding: 24px; text-align: center; }
 

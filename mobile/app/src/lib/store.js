@@ -132,6 +132,9 @@ const QUEUE_KEY = 'pf_pending_queue';
 
 // { type: 'link', projectFilename, projectName, url, title, queuedAt }
 // { type: 'note', projectFilename, projectName, text, queuedAt }
+// { type: 'todo', action: 'add',    projectFilename, projectName, title, queuedAt }
+// { type: 'todo', action: 'toggle', projectFilename, projectName, lineIndex, text, queuedAt }
+// { type: 'todo', action: 'rename', projectFilename, projectName, lineIndex, oldText, newText, queuedAt }
 export const pendingQueue = writable(
   JSON.parse(localStorage.getItem(QUEUE_KEY) || '[]')
 );
@@ -196,8 +199,22 @@ export async function flushQueue() {
         const proj = { filename: item.projectFilename };
         if (item.type === 'link') {
           await withTimeout(addLinkToProject(proj, item.url, item.title), FLUSH_ITEM_TIMEOUT_MS);
-        } else {
+        } else if (item.type === 'note') {
           await withTimeout(addTextToProjectNote(proj, item.text), FLUSH_ITEM_TIMEOUT_MS);
+        } else {
+          // Unlike addLinkToProject/addTextToProjectNote (which only ever use
+          // project.filename), addTodoTask/toggleTodoTask/renameTodoTask's
+          // refreshOneGroup() also reads project.name (to label the group it splices
+          // into allTodos) — the shared `proj` above deliberately omits name since
+          // link/note never need it, so this branch builds its own.
+          const todoProj = { filename: item.projectFilename, name: item.projectName };
+          if (item.action === 'add') {
+            await withTimeout(addTodoTask(todoProj, item.title), FLUSH_ITEM_TIMEOUT_MS);
+          } else if (item.action === 'toggle') {
+            await withTimeout(toggleTodoTask(todoProj, item.lineIndex, item.text), FLUSH_ITEM_TIMEOUT_MS);
+          } else {
+            await withTimeout(renameTodoTask(todoProj, item.lineIndex, item.oldText, item.newText), FLUSH_ITEM_TIMEOUT_MS);
+          }
         }
         console.log('[flushQueue] succeeded', item.type, item.projectName);
         remaining.shift(); // succeeded — drop it and continue with the rest
@@ -221,7 +238,8 @@ export async function flushQueue() {
         // queueing) — retrying forever won't help. Drop just this one, surface it, and
         // keep going with the rest of the queue.
         remaining.shift();
-        error.set(`Queued ${item.type === 'link' ? 'link' : 'note'} for "${item.projectName}" failed: ${e.message}`);
+        const itemLabel = item.type === 'link' ? 'link' : item.type === 'note' ? 'note' : 'to-do';
+        error.set(`Queued ${itemLabel} for "${item.projectName}" failed: ${e.message}`);
       }
     }
     const finalQueue = [...remaining, ...stillStuck];
@@ -645,14 +663,6 @@ export const activeTab = writable('launchers'); // 'launchers' | 'notes' | 'todo
 // button (in Main.svelte) and the drawer itself (which also self-closes on
 // pick/backdrop-tap) can both read/write the same flag.
 export const drawerOpen = writable(false);
-
-// Bumped (not booled) each time the Todos FAB is tapped, so Todos.svelte's own
-// focus-the-add-task-input effect fires again even on a second consecutive tap
-// where a boolean toggle would otherwise look unchanged to a reactive block.
-export const focusAddTaskSignal = writable(0);
-export function requestFocusAddTask() {
-  focusAddTaskSignal.update(n => n + 1);
-}
 
 // ── Share-to-app (Android ACTION_SEND) ──────────────────────────────────────────
 

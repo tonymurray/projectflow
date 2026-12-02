@@ -1,12 +1,13 @@
 <script>
   import { get } from 'svelte/store';
-  import { activeProject, activeConfig, activeTab, loading, error, offline, pendingQueue, queueFeedback, usingCachedCopy, fetchProjects, retryConnection, flushQueue, pendingShare, initShareReceiver, initNetworkWatcher, drawerOpen, requestFocusAddTask } from '../lib/store.js';
+  import { activeProject, activeConfig, activeTab, loading, error, offline, pendingQueue, queueFeedback, usingCachedCopy, fetchProjects, retryConnection, flushQueue, pendingShare, initShareReceiver, initNetworkWatcher, drawerOpen } from '../lib/store.js';
   import Launchers from './Launchers.svelte';
   import Notes from './Notes.svelte';
   import Todos from './Todos.svelte';
   import NavDrawer from './NavDrawer.svelte';
   import ShareTarget from './ShareTarget.svelte';
   import PasteText from './PasteText.svelte';
+  import QuickAdd from './QuickAdd.svelte';
   import Settings from './Settings.svelte';
   import Icon from './Icon.svelte';
 
@@ -21,6 +22,7 @@
 
   let showPaste = false;
   let showSettings = false;
+  let showQuickAdd = false; // same local-boolean pattern as showPaste/showSettings above
 
   function timeAgo(ts) {
     if (!ts) return 'unknown time';
@@ -75,6 +77,10 @@
     <ShareTarget share={$pendingShare} on:close={() => pendingShare.set(null)} />
   {/if}
 
+  {#if showQuickAdd}
+    <QuickAdd on:close={() => showQuickAdd = false} />
+  {/if}
+
   <!-- Main content -->
   <main>
     {#if $loading && $activeProject}
@@ -101,8 +107,8 @@
     {/if}
   </main>
 
-  {#if $activeTab === 'todos'}
-    <button class="fab" on:click={requestFocusAddTask} title="Add task">
+  {#if $activeProject}
+    <button class="fab" on:click={() => showQuickAdd = true} title="Add to project">
       <Icon name="add" size="1.4em" />
     </button>
   {/if}
