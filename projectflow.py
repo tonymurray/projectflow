@@ -5231,6 +5231,23 @@ class ProjectFlowApp(QMainWindow):
         self._proj_promoted_category = QComboBox()
         form_layout.addRow(field_label("Promoted Category Tab:"), self._proj_promoted_category)
 
+        # File Tabs (Focus layout only) — promotes the generic "Files" tab into up to
+        # two dedicated fixed-root tabs instead (see _file_tab_ids()): "Work Files"
+        # (this project's Work Folder) and "Docs Folder" (this project's own Documents
+        # folder). Either/both/neither; enabling either replaces the generic Files tab
+        # entirely for this project. Switching into one of these always jumps straight
+        # to that root (see _reset_file_tab_root_if_fixed()) — free navigation from
+        # there, same widget as the generic Files tab otherwise.
+        file_tabs_layout = QHBoxLayout()
+        self._proj_file_tab_work = QCheckBox("Work Files")
+        self._proj_file_tab_work.setToolTip("Promote the Work Folder to its own Launcher Tab Bar tab")
+        self._proj_file_tab_docs = QCheckBox("Docs Folder")
+        self._proj_file_tab_docs.setToolTip("Promote this project's Documents folder to its own Launcher Tab Bar tab")
+        file_tabs_layout.addWidget(self._proj_file_tab_work)
+        file_tabs_layout.addWidget(self._proj_file_tab_docs)
+        file_tabs_layout.addStretch()
+        form_layout.addRow(field_label("File Tabs:"), file_tabs_layout)
+
         # Default Viewer Tab (label only — "Viewer" alone was ambiguous next to "Default
         # Launcher Tab" above; internal attribute/values unchanged)
         self._proj_default_viewer = QComboBox()
@@ -5446,6 +5463,8 @@ class ProjectFlowApp(QMainWindow):
         self._proj_default_launcher_tab.currentTextChanged.connect(self._mark_settings_form_dirty)
         self._proj_docs_resources_mode.currentTextChanged.connect(self._mark_settings_form_dirty)
         self._proj_promoted_category.currentTextChanged.connect(self._mark_settings_form_dirty)
+        self._proj_file_tab_work.toggled.connect(self._mark_settings_form_dirty)
+        self._proj_file_tab_docs.toggled.connect(self._mark_settings_form_dirty)
 
         self._style_settings_form()
 
@@ -5542,6 +5561,8 @@ class ProjectFlowApp(QMainWindow):
         self._proj_use_three_columns.setStyleSheet(label_style)
         self._proj_is_shared.setStyleSheet(label_style)
         self._proj_trust_shared.setStyleSheet(label_style)
+        self._proj_file_tab_work.setStyleSheet(label_style)
+        self._proj_file_tab_docs.setStyleSheet(label_style)
         self._style_project_color_button()
         section_label_style = f"color: {self.t('fg_primary')}; font-weight: bold; font-size: 13px;"
         desc_style = f"color: {self.t('fg_secondary')}; font-size: 12px;"
@@ -5611,10 +5632,22 @@ class ProjectFlowApp(QMainWindow):
         enabled_launcher_ids = self._enabled_launcher_tab_ids()
         ordered_launcher_ids = self._ordered_tab_ids("launcher_tab_order", enabled_launcher_ids, enabled_launcher_ids)
         promoted_label = self._promoted_category_name()
+        # Same "Docs & Resources" merged-label reasoning as the tab-bar builder in
+        # build_main_content() — keeps this dropdown's wording in sync with what the
+        # tab row actually shows.
+        docs_resources_label = "Docs & Resources" if len(self._resolve_docs_resources_tabs()) == 1 else None
+        fixed_tab_labels = {
+            "work_files": "Work Files", "doc_files": "Docs Folder",
+            "docs": docs_resources_label or "Docs", "resources": docs_resources_label or "Resources",
+        }
         self._proj_default_launcher_tab.clear()
         self._proj_default_launcher_tab.addItem("", None)
         for tid in ordered_launcher_ids:
-            self._proj_default_launcher_tab.addItem(promoted_label if tid == "promoted" else tid, tid)
+            if tid == "promoted":
+                label = promoted_label
+            else:
+                label = fixed_tab_labels.get(tid, tid)
+            self._proj_default_launcher_tab.addItem(label, tid)
 
         self._proj_docs_resources_mode.setCurrentIndex(
             self._proj_docs_resources_mode.findData(getattr(self, 'config_docs_resources_mode', None))
@@ -5633,6 +5666,10 @@ class ProjectFlowApp(QMainWindow):
         self._proj_promoted_category.setCurrentIndex(
             self._proj_promoted_category.findData(getattr(self, 'config_promoted_category', None))
         )
+
+        enabled_file_tabs = set(getattr(self, 'config_file_tabs', None) or [])
+        self._proj_file_tab_work.setChecked("work_files" in enabled_file_tabs)
+        self._proj_file_tab_docs.setChecked("doc_files" in enabled_file_tabs)
 
         viewer_tab_canonical = list(self._TAB_ORDER_CONFIG[DraggableTabButton.VIEWER_TAB_MIME][1])
         # "alltodo"/"allresources" are excluded from this dropdown deliberately — their
@@ -7043,6 +7080,7 @@ class ProjectFlowApp(QMainWindow):
                 # launcher_tab_default, unlike column2_default's immediate-apply right
                 # above it, found while wiring up the new promoted-category tab).
                 self.active_launcher_tab = self.config_launcher_tab_default
+                self._reset_file_tab_root_if_fixed(self.active_launcher_tab)
 
             self.config_docs_resources_mode = self._proj_docs_resources_mode.currentData() or None
 
@@ -7053,6 +7091,19 @@ class ProjectFlowApp(QMainWindow):
                 self.docs_categories.discard(selected_promoted)
                 self._persist_docs_categories()
             self.config_promoted_category = selected_promoted
+
+            file_tabs = []
+            if self._proj_file_tab_work.isChecked():
+                file_tabs.append("work_files")
+            if self._proj_file_tab_docs.isChecked():
+                file_tabs.append("doc_files")
+            self.config_file_tabs = file_tabs
+            # If the currently-active tab is the generic "files" one and it's about to
+            # be replaced (or vice versa), land somewhere valid rather than on a tab id
+            # that no longer resolves to anything this project shows.
+            if self.active_launcher_tab in ("files", "work_files", "doc_files") and self.active_launcher_tab not in self._file_tab_ids():
+                self.active_launcher_tab = self._file_tab_ids()[0]
+                self._reset_file_tab_root_if_fixed(self.active_launcher_tab)
             self.config_pdf_file = self._proj_pdf_file.text().strip() or None
             self.config_webview_url = self._proj_webview_url.text().strip() or None
             self.config_image_file = self._proj_image_file.text().strip() or None
@@ -7382,6 +7433,11 @@ class ProjectFlowApp(QMainWindow):
                 config_data["promoted_category"] = self.config_promoted_category
             elif "promoted_category" in config_data:
                 del config_data["promoted_category"]
+
+            if self.config_file_tabs:
+                config_data["file_tabs"] = self.config_file_tabs
+            elif "file_tabs" in config_data:
+                del config_data["file_tabs"]
 
             if self.config_pdf_file:
                 config_data["pdf_file"] = self.config_pdf_file
@@ -8247,6 +8303,10 @@ StartupNotify=true
                 # None/absent means "no override" (follow global default / nothing promoted).
                 self.config_docs_resources_mode = config_data.get('docs_resources_mode', None)
                 self.config_promoted_category = config_data.get('promoted_category', None)
+                # Per-project "File Tabs" — promotes the generic Files tab into up to two
+                # fixed-root tabs instead (see _file_tab_ids()). [] (default) means the
+                # plain generic Files tab.
+                self.config_file_tabs = config_data.get('file_tabs', [])
                 # Load per-config terminal override
                 self.config_terminal = config_data.get('terminal', None)
                 # Load project-local notes file path if specified
@@ -8298,6 +8358,7 @@ StartupNotify=true
                     self.active_launcher_tab = config_data.get('active_launcher_tab', 'files')
                     if self.config_launcher_tab_default:
                         self.active_launcher_tab = self.config_launcher_tab_default
+                    self._reset_file_tab_root_if_fixed(self.active_launcher_tab)
 
                     # Editor tabs (see CodeTabState) — restored here, gated on an actual
                     # project switch, rather than in load_notes() (which reruns on every
@@ -8364,6 +8425,7 @@ StartupNotify=true
                 self.config_launcher_tab_default = None
                 self.config_docs_resources_mode = None
                 self.config_promoted_category = None
+                self.config_file_tabs = []
                 self.config_terminal = None
                 self.config_browser_new_tab = None
                 self.config_notes_file = None
@@ -12632,7 +12694,13 @@ function filterAliases(q) {{
         Global/machine-wide (settings['disabled_launcher_tabs']), not per-project. Note:
         Docs/Resources visibility is actually resolved via _resolve_docs_resources_tabs()
         (which layers a per-project override on top of this same global list) — this raw
-        gate is still used directly for Files/Apps, which stay global-only by design."""
+        gate is still used directly for Files/Apps, which stay global-only by design.
+        "work_files"/"doc_files" (the per-project Work-Folder/Documents-folder file tabs
+        that can replace the generic Files tab, see _file_tab_ids()) are gated by this
+        SAME "files" checkbox, not their own — hiding Files globally hides whichever
+        file-tab variant a project happens to show."""
+        if tab_id in ("work_files", "doc_files"):
+            tab_id = "files"
         return tab_id not in self.settings.get("disabled_launcher_tabs", [])
 
     def _is_viewer_tab_enabled(self, tab_id):
@@ -12675,13 +12743,43 @@ function filterAliases(q) {{
         real_names = {cn for cat_dict in self.COLUMN_1 for cn in cat_dict.keys()}
         return name if name in real_names else None
 
+    def _file_tab_ids(self):
+        """Which file-browsing tab(s) represent "Files" for this project: the plain
+        generic Files tab (browse anywhere) by default, or up to two dedicated
+        fixed-root tabs — "Work Files" (this project's Work Folder, config_folder_path)
+        and "Docs Folder" (this project's own documents/<slug>/ folder) — when promoted
+        via config_file_tabs (Project Settings -> "File Tabs" checkboxes). Enabling
+        either replaces the generic tab entirely for this project; enabling neither
+        (the default, []) falls back to plain "files". Order is fixed: work_files
+        before doc_files when both are enabled."""
+        enabled = getattr(self, 'config_file_tabs', None) or []
+        if not enabled:
+            return ["files"]
+        return [t for t in ("work_files", "doc_files") if t in enabled]
+
+    def _reset_file_tab_root_if_fixed(self, tab_name):
+        """Re-anchor the Quick File Browser Panel's navigation to the pinned root when
+        (just) switching INTO a fixed-root file tab (see _file_tab_ids()) — "Work
+        Files"/"Docs Folder" always open directly at that folder. Called from
+        _switch_launcher_tab() (the click path) and load_config()'s active-tab restore
+        (the project-switch/pinned-default path) — the two real "entering this tab"
+        transitions — not from build_main_content() itself, so navigating deeper
+        within the tab and triggering an unrelated rebuild doesn't keep resetting you
+        back to the root."""
+        if tab_name == "work_files":
+            self.launcher_folder_current_path = getattr(self, 'config_folder_path', None) or os.path.expanduser("~")
+        elif tab_name == "doc_files":
+            self.launcher_folder_current_path = self._get_or_create_project_documents_folder()
+
     def _enabled_launcher_tab_ids(self):
         """Canonical-order launcher tab ids currently available for the active project.
         Docs/Resources honor this project's combine/separate override (see
         _resolve_docs_resources_tabs()); "promoted" appears only when this project has a
-        category currently promoted (see _promoted_category_name()); Files/Apps stay
-        global-only (Settings -> Features) — no per-project override for those two, by
-        design. Doubles as both the canonical_order AND valid_ids argument everywhere this
+        category currently promoted (see _promoted_category_name()); the Files slot
+        resolves to _file_tab_ids() (plain "files", or the promoted "work_files"/
+        "doc_files" pair), gated by the same global "files" Settings -> Features
+        checkbox either way; Apps stays global-only too — no per-project override for
+        it. Doubles as both the canonical_order AND valid_ids argument everywhere this
         feeds _ordered_tab_ids() — safe, since that function's backfill loop only ever
         positions ids that are already in valid_ids, so pre-filtering the canonical list
         down to exactly the currently-valid ids changes nothing about the relative order
@@ -12692,7 +12790,10 @@ function filterAliases(q) {{
         ids = [t for t in ("docs", "resources") if t in shown]
         if self._promoted_category_name():
             ids.append("promoted")
-        ids += [t for t in ("files", "apps") if self._is_launcher_tab_enabled(t)]
+        if self._is_launcher_tab_enabled("files"):
+            ids += self._file_tab_ids()
+        if self._is_launcher_tab_enabled("apps"):
+            ids.append("apps")
         return ids
 
     def _save_viewer_tab_order_to_config(self, order):
@@ -13891,7 +13992,7 @@ function filterAliases(q) {{
             # the category list with a panel built directly into column_layout — this flag
             # gates the search/add header row too, which has nothing to search/add to then.
             hide_launchers_for_folder_panel = (
-                focus_launcher_tab_active and self.active_launcher_tab in ("files", "apps")
+                focus_launcher_tab_active and self.active_launcher_tab in ("files", "work_files", "doc_files", "apps")
             )
 
             # These widgets only get (re)built below when the panel is actually expanded this
@@ -14049,15 +14150,28 @@ function filterAliases(q) {{
                         # Labels/tooltips keyed by id; left-to-right order comes from
                         # _ordered_tab_ids() (user-customizable via drag, see
                         # DraggableTabButton below) rather than being fixed here.
+                        # When Docs/Resources are merged into one tab (docs_resources_merged,
+                        # computed above — either because this project forces "combine", or
+                        # because Settings -> Features globally hides one), label the
+                        # surviving tab "Docs & Resources" rather than just "Docs" (today's
+                        # hardcoded combine-survivor) or whichever single name happened to
+                        # not be hidden — a plain single-concept name here would be both
+                        # inaccurate (it holds both buckets) and confusingly similar to the
+                        # new "Docs Folder" file tab right next to it.
+                        docs_resources_label = "Docs & Resources" if docs_resources_merged else None
                         launcher_tab_defs = {
-                            "docs": ("Docs", "Local documentation files (.md/.html/.pdf/.txt)"),
-                            "resources": ("Resources", "Websites and everything else"),
+                            "docs": (docs_resources_label or "Docs", "Local documentation files (.md/.html/.pdf/.txt)"),
+                            "resources": (docs_resources_label or "Resources", "Websites and everything else"),
                             # Only ever actually rendered when "promoted" is in
                             # launcher_tab_ids below, which only happens when
                             # _promoted_category_name() resolves — the "or ''" fallback
                             # here is never user-visible.
                             "promoted": (self._promoted_category_name() or "", "Promoted category — see Project Settings"),
                             "files": ("Files", "Browse files (opens into the viewer)"),
+                            # Promoted Files variants (see _file_tab_ids()) — replace the
+                            # generic "files" entry above for this project when enabled.
+                            "work_files": ("Work Files", "This project's Work Folder — opens into the viewer"),
+                            "doc_files": ("Docs Folder", "This project's Documents folder — opens into the viewer"),
                             "apps": ("Apps", "Applications relevant to this project"),
                         }
                         enabled_launcher_ids = self._enabled_launcher_tab_ids()
@@ -14067,10 +14181,21 @@ function filterAliases(q) {{
                         for tab_id in launcher_tab_ids:
                             tab_label, tab_tooltip = launcher_tab_defs[tab_id]
                             tab_btn = DraggableTabButton(tab_id, DraggableTabButton.LAUNCHER_TAB_MIME, self)
-                            tab_btn.setText(f" {tab_label}")
+                            # QPushButton.setText() treats a single "&" as a mnemonic
+                            # marker (underlines the next letter and swallows the "&"
+                            # itself) — confirmed via a real rendered-pixmap check, not
+                            # just docs. "&&" is the escape for a literal "&". Only
+                            # needed here, not for the combo box items/tooltips that
+                            # reuse these same label strings elsewhere — those render
+                            # "&" literally with no mnemonic processing.
+                            tab_btn.setText(f" {tab_label}".replace("&", "&&"))
                             tab_btn.setMinimumHeight(_pf_btn_min_height)
                             tab_btn.setToolTip(f"{tab_tooltip}\n(drag to reorder)")
-                            tab_icon_path = os.path.join(self.script_dir, "assets", "tab-icons", f"{tab_id}.png")
+                            # "work_files"/"doc_files" reuse the plain Files icon — same
+                            # concept (a file browser), just rooted differently — rather
+                            # than needing two new bundled icon assets.
+                            icon_tab_id = "files" if tab_id in ("work_files", "doc_files") else tab_id
+                            tab_icon_path = os.path.join(self.script_dir, "assets", "tab-icons", f"{icon_tab_id}.png")
                             if os.path.exists(tab_icon_path):
                                 tab_btn.setIcon(QIcon(tab_icon_path))
                                 tab_btn.setIconSize(QSize(16, 16))
@@ -14128,7 +14253,7 @@ function filterAliases(q) {{
                         column_layout.addLayout(launcher_tabs_layout)
                         column_layout.addSpacing(3)
 
-                        if not self.edit_mode and self.active_launcher_tab == "files":
+                        if not self.edit_mode and self.active_launcher_tab in ("files", "work_files", "doc_files"):
                             self._build_launcher_folder_panel(column_layout)
                         elif not self.edit_mode and self.active_launcher_tab == "apps":
                             self._build_apps_tab(column_layout)
@@ -18917,16 +19042,18 @@ function filterAliases(q) {{
         read as "the tab is broken" rather than "there's nothing to show here yet"."""
         if not self._is_launcher_tab_enabled(tab_name):
             return
-        if self.edit_mode and tab_name in ("files", "apps"):
+        if self.edit_mode and tab_name in ("files", "work_files", "doc_files", "apps"):
+            label = {"work_files": "Work Files", "doc_files": "Docs Folder"}.get(tab_name, tab_name.title())
             QMessageBox.information(
                 self, "Not Available While Editing",
-                f"The {tab_name.title()} tab isn't available while editing.\n\n"
+                f"The {label} tab isn't available while editing.\n\n"
                 "Save your changes (💾 Save) or exit edit mode first."
             )
             return
         if tab_name == self.active_launcher_tab:
             return
         self.active_launcher_tab = tab_name
+        self._reset_file_tab_root_if_fixed(tab_name)
         self._save_active_launcher_tab_to_config()
         self.refresh_projects()
 
