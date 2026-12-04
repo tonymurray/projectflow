@@ -39,7 +39,7 @@ import hashlib
 from pathlib import Path
 import fitz  # PyMuPDF for PDF rendering
 from PyQt6.QtWebEngineWidgets import QWebEngineView
-from PyQt6.QtWebEngineCore import QWebEngineSettings, QWebEngineProfile, QWebEnginePage
+from PyQt6.QtWebEngineCore import QWebEngineSettings, QWebEngineProfile, QWebEnginePage, QWebEngineScript
 from PyQt6.QtCore import QUrl
 from themes import get_theme, detect_system_theme, THEMES, get_dimensions, MODERN_ACCENT_DEFAULTS
 import os_integration
@@ -3346,6 +3346,45 @@ class ProjectFlowApp(QMainWindow):
         self._settings_console_backend.currentIndexChanged.connect(lambda _: _update_ttyd_missing_warning())
         _update_ttyd_missing_warning()
         layout.addRow("", self._settings_ttyd_missing_label)
+
+        # Terminal Font Scale — ttyd/xterm.js only (see _spawn_terminal_tab()'s "-t
+        # fontSize=" client-option). Exposed as a user setting rather than a hardcoded
+        # value or an attempted auto-fix, since the thing it compensates for —
+        # QtWebEngine's own embedded-Chromium DPI detection diverging from the rest of
+        # an otherwise-correctly-scaled desktop (confirmed live, 2026-12-04: ttyd
+        # rendered correctly in a real browser and every native Qt widget rendered
+        # correctly too, isolating the mismatch to this one QWebEngineView — see
+        # ai/issues.md) — varies by machine/driver/OS, not something one fixed number
+        # could cover for everyone.
+        terminal_scale_spinbox_style = f"""
+            QSpinBox {{
+                background-color: {self.t('bg_secondary')};
+                color: {self.t('fg_primary')};
+                border: 1px solid {self.t('border')};
+                border-radius: 4px;
+                padding: 6px;
+                min-height: 20px;
+            }}
+        """
+        terminal_scale_label = QLabel("Terminal Font Scale:")
+        terminal_scale_label.setStyleSheet(label_style)
+        self._settings_terminal_font_scale = QSpinBox()
+        self._settings_terminal_font_scale.setRange(50, 300)
+        self._settings_terminal_font_scale.setSingleStep(5)
+        self._settings_terminal_font_scale.setSuffix("%")
+        self._settings_terminal_font_scale.setValue(self.settings.get("terminal_font_scale", 100))
+        self._settings_terminal_font_scale.setStyleSheet(terminal_scale_spinbox_style)
+        self._settings_terminal_font_scale.setToolTip(
+            "Scales the embedded Terminal (ttyd) tab's font size. Only matters if it "
+            "looks too small/large on this machine (a display-scaling mismatch inside "
+            "QtWebEngine, not something ProjectFlow can reliably auto-detect). Applies "
+            "to newly-spawned terminal tabs, not ones already open."
+        )
+        layout.addRow(terminal_scale_label, self._settings_terminal_font_scale)
+
+        terminal_scale_hint = QLabel("Restart ProjectFlow (or close and reopen the Terminal tab) to apply.")
+        terminal_scale_hint.setStyleSheet(f"color: {self.t('fg_secondary')}; font-size: 11px;")
+        layout.addRow("", terminal_scale_hint)
 
         # Code Editor Backend (setting key stays "code_editor_backend") — same
         # dropdown/live-warning shape as Terminal Backend above, just swapping the
@@ -7211,6 +7250,12 @@ class ProjectFlowApp(QMainWindow):
                 self.settings["console_backend"] = console_backend
             elif "console_backend" in self.settings:
                 del self.settings["console_backend"]  # qtconsole is the implicit default
+
+            terminal_font_scale = self._settings_terminal_font_scale.value()
+            if terminal_font_scale != 100:
+                self.settings["terminal_font_scale"] = terminal_font_scale
+            elif "terminal_font_scale" in self.settings:
+                del self.settings["terminal_font_scale"]  # 100% is the implicit default
 
             code_editor_backend = self._settings_code_editor_backend.currentData()
             if code_editor_backend and code_editor_backend != "codemirror":
@@ -11137,6 +11182,13 @@ function filterAliases(q) {{
         # with the old central widget's tree by the setCentralWidget() call just below.
         if getattr(self, 'settings_form', None) is not None:
             self.settings_form.setParent(self)
+        # self.console_widget (the qtconsole RichJupyterWidget) needs this same
+        # detach-before-teardown treatment — see build_main_content()'s console_container
+        # block for why it's now a persistent, create-once widget rather than being rebuilt
+        # from scratch (with a brand-new kernel) on every refresh. getattr-guarded since it
+        # doesn't exist yet on the very first init_ui() call (created lazily on first need).
+        if getattr(self, 'console_widget', None) is not None:
+            self.console_widget.setParent(self)
 
         # Create central widget and layout
         central_widget = QWidget()
@@ -16236,50 +16288,87 @@ function filterAliases(q) {{
                         from qtconsole.rich_jupyter_widget import RichJupyterWidget
                         from qtconsole.inprocess import QtInProcessKernelManager
 
-                        # Create kernel manager
-                        self.kernel_manager = QtInProcessKernelManager()
-                        self.kernel_manager.start_kernel()
-                        self.kernel_client = self.kernel_manager.client()
-                        self.kernel_client.start_channels()
+                        # self.console_widget/kernel_manager/kernel_client are created ONCE
+                        # and reused across every build_main_content() rebuild — NOT
+                        # recreated per rebuild, unlike this block's original design (which
+                        # built a brand-new kernel + RichJupyterWidget every single time,
+                        # including on every project switch, viewer-tab switch, and
+                        # edit-mode toggle, since this whole method reruns on all of those).
+                        # Root cause of a real, reproducible crash: every qtconsole
+                        # execute() call (including the hidden setup calls below) ends in
+                        # ipykernel's InProcessKernelClient._dispatch_to_kernel() calling
+                        # self.shell_channel.call_handlers_later(reply_msg) — which, for the
+                        # Qt-specific channel class used here (qtconsole.inprocess.
+                        # QtInProcessChannel.call_handlers_later), schedules
+                        # `QtCore.QTimer.singleShot(0, do_later)` with NO stored handle and
+                        # no check of the channel's started/stopped state. Confirmed by
+                        # reading both vendored sources directly: once that reply has been
+                        # scheduled, NOTHING can cancel it — calling stop_channels()/
+                        # shutdown_kernel() afterward (tried first; confirmed NOT to fix
+                        # this) has zero effect on an already-scheduled singleShot. So
+                        # recreating the kernel/widget on every rebuild meant a reply
+                        # scheduled by the PREVIOUS rebuild's kernel could still fire,
+                        # delivering it into the OLD console_widget's QTextEdit right after
+                        # the following rebuild's setCentralWidget() call had already
+                        # destroyed it — "RuntimeError: wrapped C/C++ object of type
+                        # QTextEdit has been deleted", raised inside a Qt-driven dispatch
+                        # callback rather than ordinary Python code, which PyQt6 treats as
+                        # fatal and aborts the whole process rather than raising a
+                        # catchable exception. Making the widget persistent (the same
+                        # "create once, detach/re-add every rebuild" pattern already used
+                        # for self.webview/self.notes_webview — see init_ui()'s detach
+                        # block) removes the race entirely: there's only ever one kernel
+                        # for the app's whole lifetime, so a deferred reply can never
+                        # outlive the widget it targets.
+                        if getattr(self, 'console_widget', None) is None:
+                            # Create kernel manager
+                            self.kernel_manager = QtInProcessKernelManager()
+                            self.kernel_manager.start_kernel()
+                            self.kernel_client = self.kernel_manager.client()
+                            self.kernel_client.start_channels()
 
-                        # Create console widget with dark theme
-                        self.console_widget = RichJupyterWidget()
-                        self.console_widget.kernel_manager = self.kernel_manager
-                        self.console_widget.kernel_client = self.kernel_client
-                        # Set dark color scheme
-                        self.console_widget.syntax_style = 'monokai'
-                        self.console_widget.set_default_style('linux')
-                        self.console_widget.style_sheet = """
-                            .in-prompt { color: #6aaf50; }
-                            .in-prompt-number { color: #6aaf50; font-weight: bold; }
-                            .out-prompt { color: #bf5656; }
-                            .out-prompt-number { color: #bf5656; font-weight: bold; }
-                        """
-                        # Set LS_COLORS for better directory colors in shell commands
-                        self.console_widget.execute('%colors Linux', hidden=True)
-                        self.console_widget.execute(
-                            'import os; os.environ["LS_COLORS"] = "di=1;38;2;61;174;233"',  # #3DAEE9
-                            hidden=True
-                        )
-                        # Navigate to default console path if set
+                            # Create console widget with dark theme
+                            self.console_widget = RichJupyterWidget()
+                            self.console_widget.kernel_manager = self.kernel_manager
+                            self.console_widget.kernel_client = self.kernel_client
+                            # Set dark color scheme
+                            self.console_widget.syntax_style = 'monokai'
+                            self.console_widget.set_default_style('linux')
+                            self.console_widget.style_sheet = """
+                                .in-prompt { color: #6aaf50; }
+                                .in-prompt-number { color: #6aaf50; font-weight: bold; }
+                                .out-prompt { color: #bf5656; }
+                                .out-prompt-number { color: #bf5656; font-weight: bold; }
+                            """
+                            # Set LS_COLORS for better directory colors in shell commands
+                            self.console_widget.execute('%colors Linux', hidden=True)
+                            self.console_widget.execute(
+                                'import os; os.environ["LS_COLORS"] = "di=1;38;2;61;174;233"',  # #3DAEE9
+                                hidden=True
+                            )
+                            self.console_widget.setStyleSheet("""
+                                QPlainTextEdit, QTextEdit {
+                                    background-color: #1e1e1e;
+                                    color: #d4d4d4;
+                                    selection-background-color: #264f78;
+                                    font-family: monospace;
+                                    font-size: 11pt;
+                                }
+                                QWidget {
+                                    background-color: #1e1e1e;
+                                    border: 2px solid #3c3c3c;
+                                    border-radius: 5px;
+                                }
+                            """)
+                        # Navigate to this project's console path on every rebuild (unlike
+                        # kernel/widget creation above, this still needs to happen again on
+                        # every project switch) — console_path_label is itself rebuilt fresh
+                        # every call (create_console_toolbar() above), so it always needs
+                        # re-setting regardless of whether the kernel/widget are new.
                         if hasattr(self, 'console_path') and self.console_path:
                             expanded = os.path.expanduser(self.console_path)
                             self.console_widget.execute(f'import os; os.chdir("{expanded}")', hidden=True)
                             self.console_path_label.setText(expanded)
-                        self.console_widget.setStyleSheet("""
-                            QPlainTextEdit, QTextEdit {
-                                background-color: #1e1e1e;
-                                color: #d4d4d4;
-                                selection-background-color: #264f78;
-                                font-family: monospace;
-                                font-size: 11pt;
-                            }
-                            QWidget {
-                                background-color: #1e1e1e;
-                                border: 2px solid #3c3c3c;
-                                border-radius: 5px;
-                            }
-                        """)
                         console_container_layout.addWidget(self.console_widget)
                         self.console_available = True
                     except ImportError:
@@ -21516,11 +21605,99 @@ function filterAliases(q) {{
             tab.webview = QWebEngineView()
             self._enable_web_fullscreen_support(tab.webview)
             tab.webview.loadFinished.connect(lambda ok, t=tab: setattr(t, 'ready', ok))
+            # Real root cause of the tiny/wrongly-sized Terminal text (ai/issues.md,
+            # 2026-12-04), found via forum research, not guessed: a confirmed Blink/
+            # Chromium regression (xterm.js issues #6297/#6312) where a canvas
+            # `ctx.font` string starting with a leading space gets silently REJECTED —
+            # Chromium falls back to its own small default canvas font instead of
+            # raising an error, regardless of what size was actually requested. xterm.js
+            # builds that string as `` `${italic}${weight} ${size}px ${family}` `` —
+            # whenever `italic` is empty (the non-italic case, i.e. always, for a plain
+            # shell prompt), the result starts with a space before the weight. This
+            # explains every earlier dead end: font-size/zoom/renderer-type never
+            # mattered because the font string was never successfully applied in the
+            # first place; devicePixelRatio/canvas-ratio checks came back clean because
+            # cell-width *measurement* uses a separate, unaffected code path. Already
+            # fixed upstream in Chromium (crrev.com/c/8573817) and shipped in Electron
+            # 45.3.2 — just not yet in whatever Chromium this PyQt6-WebEngine build
+            # bundles. Workaround: the same runtime patch VS Code shipped for this exact
+            # regression — wrap CanvasRenderingContext2D.prototype.font's setter to trim
+            # the string before it reaches Chromium's (buggy) parser. Injected as a
+            # QWebEngineScript at DocumentCreation (before ttyd's own page scripts run)
+            # into the MainWorld (the same JS realm the page's own code executes in, so
+            # the patched prototype is the one xterm.js actually uses) — not yet
+            # confirmed fixed live; update ai/issues.md with the real result.
+            _font_patch_script = QWebEngineScript()
+            _font_patch_script.setName("canvas-font-whitespace-trim-workaround")
+            _font_patch_script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+            _font_patch_script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+            _font_patch_script.setRunsOnSubFrames(True)
+            _font_patch_script.setSourceCode("""
+                (function() {
+                    try {
+                        var desc = Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, 'font');
+                        if (desc && desc.set) {
+                            Object.defineProperty(CanvasRenderingContext2D.prototype, 'font', {
+                                get: desc.get,
+                                set: function(v) { desc.set.call(this, String(v).trim()); },
+                                configurable: true,
+                            });
+                        }
+                    } catch (e) {}
+                })();
+            """)
+            tab.webview.page().scripts().insert(_font_patch_script)
 
         shell = os.environ.get("SHELL", "bash")
+        # Terminal Font Scale (Settings → Applications → "Terminal Font Scale", see
+        # _create_applications_tab()) multiplies a fixed baseline xterm.js font size.
+        # Found live (2026-12-04, ai/issues.md): after a NixOS channel bump (26.11), this
+        # Terminal tab rendered each character correctly shaped but far too small for its
+        # cell, isolated to this one QWebEngineView (Notes/Help, also QtWebEngine, render
+        # fine; ttyd/xterm.js renders fine in a real desktop browser). A devicePixelRatio
+        # mismatch was the leading theory but was directly disproven via the page's own
+        # remote-debugging console: window.devicePixelRatio (1.5, matching this machine's
+        # real 150% scale) and the terminal canvas's actual backing-store-to-CSS pixel
+        # ratio agreed EXACTLY — no scaling bug there at all. Current leading theory:
+        # xterm.js's canvas renderer resolves its font via Skia's own font-matching (a
+        # different subsystem than the DOM text layout Notes/Help use), and the bare
+        # generic "monospace" CSS keyword may be resolving — specifically inside
+        # QtWebEngine's bundled font-matching environment — to a legacy fixed-pixel-size
+        # bitmap font rather than a scalable TrueType/OpenType one; a bitmap font can't be
+        # drawn at an arbitrary requested size, which would explain why the CSS-measured
+        # cell width grows correctly with fontSize (a different, apparently-unaffected
+        # code path) while the actually-drawn glyph stays pinned small regardless. Pinning
+        # an explicit, named scalable font (with "monospace" only as a last-resort
+        # fallback) tests this directly. Still unconfirmed — if this doesn't fix it
+        # either, don't theorize further without checking what ctx.font Skia actually end
+        # up resolving to (e.g. via a remote-debugging breakpoint on CanvasRenderingContext2D.
+        # fillText) rather than guessing again. terminal_font_scale is a user-adjustable
+        # compensating multiplier regardless of root cause, since the actual mismatch
+        # turned out to be machine-specific either way.
+        TERMINAL_BASE_FONT_SIZE = 14
+        font_scale_percent = self.settings.get("terminal_font_scale", 100)
+        terminal_font_size = max(1, round(TERMINAL_BASE_FONT_SIZE * font_scale_percent / 100))
         try:
             proc = subprocess.Popen(
-                ["ttyd", "-i", "127.0.0.1", "-p", "0", "-W", "-O", "-w", tab.cwd, shell],
+                ["ttyd", "-i", "127.0.0.1", "-p", "0", "-W", "-O",
+                 "-t", "fontFamily=DejaVu Sans Mono, Liberation Mono, Noto Sans Mono, monospace",
+                 "-t", f"fontSize={terminal_font_size}",
+                 # ttyd/xterm.js defaults to rendererType "webgl" (a GPU texture-atlas
+                 # glyph renderer — confirmed via its own console log, "[ttyd] WebGL
+                 # renderer loaded", and via its vendored source: `rendererType:"webgl"`
+                 # is the hardcoded default, "canvas"/"dom" the alternatives). That's an
+                 # entirely different code path from the plain Canvas2D `ctx.font`
+                 # rendering this file's font-size/devicePixelRatio investigation was
+                 # based on (ai/issues.md, 2026-12-04) — and GPU-texture-adjacent code is
+                 # exactly the class of thing already shown fragile on this app's own
+                 # known-problematic hardware/driver combination (see the GPU-compositor
+                 # "Reduced surface width" SIGILL saga elsewhere in ai/issues.md). Forcing
+                 # the plain canvas renderer sidesteps the WebGL glyph-atlas path entirely
+                 # while still using real <canvas> drawing (unlike "dom", a further,
+                 # slower fallback) — not yet confirmed as the actual fix, so update
+                 # ai/issues.md with the result either way rather than assuming.
+                 "-t", "rendererType=canvas",
+                 "-w", tab.cwd, shell],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                 start_new_session=False,  # must die with the app, not survive it
             )
@@ -21545,6 +21722,17 @@ function filterAliases(q) {{
         tab.proc = proc
         tab.port = port
         tab.ready = False
+        # Experimental: Chromium's page zoom (setZoomFactor) reshapes layout at a higher
+        # level than devicePixelRatio/backing-store scaling, so it's a genuinely different
+        # mechanism than everything else tried for the tiny-canvas-text bug (ai/issues.md,
+        # 2026-12-04) — forcing QtWebEngine's internal Chromium scale via
+        # QTWEBENGINE_CHROMIUM_FLAGS=--force-device-scale-factor didn't help (confirmed
+        # live), suggesting QtWebEngine's own canvas-layer compositing reads Qt's screen
+        # scale directly rather than that flag. Reuses terminal_font_scale (Settings →
+        # Applications → "Terminal Font Scale") as the zoom multiplier too, purely so this
+        # can be tested at different values without another code change — not yet confirmed
+        # as an actual fix.
+        tab.webview.setZoomFactor(self.settings.get("terminal_font_scale", 100) / 100)
         tab.webview.setUrl(QUrl(f"http://127.0.0.1:{port}/"))
         return True
 
